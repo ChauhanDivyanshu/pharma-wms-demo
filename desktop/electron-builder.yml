@@ -1,0 +1,29 @@
+appId: com.careformulation.pharmawms
+productName: Care Formulation Pharma WMS
+asar: true
+disableAsarIntegrity: true
+directories:
+  output: release-frontend
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+  - assets/app.ico
+extraResources:
+  - from: ../frontend/dist
+    to: frontend
+win:
+  signAndEditExecutable: false
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/app.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  installerIcon: assets/app.ico
+  uninstallerIcon: assets/app.ico
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Care Formulation Pharma WMS

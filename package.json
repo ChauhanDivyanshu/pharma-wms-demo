@@ -1,0 +1,16 @@
+{
+  "name": "care-formulation-pharma-wms",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm --prefix frontend run dev",
+    "dev:backend": "node scripts/dev.cjs backend",
+    "dev:full": "node scripts/dev.cjs full",
+    "build": "npm run build --prefix frontend",
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-desktop.ps1",
+    "typecheck": "npm --prefix frontend run typecheck",
+    "test": "npm run typecheck && npm run test:backend",
+    "test:backend": "node scripts/test-backend.cjs",
+    "preview": "npm --prefix frontend run preview"
+  }
+}

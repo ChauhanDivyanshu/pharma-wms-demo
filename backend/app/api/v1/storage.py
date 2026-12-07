@@ -1,0 +1,570 @@
+import io
+import json
+from datetime import date, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+import qrcode
+
+from app.database.session import get_db
+from app.models import (
+    Batch, CartonLocationMovement, Document, GrnCarton, GrnCartonItem, GrnLineItem,
+    InventoryLocationBalance, LocationMovement, Product, PutawayTask,
+    WarehouseLocation,
+)
+from app.models.entities import utcnow
+from app.services.storage_service import (
+    location_dict, product_storage_letter, section_for_location, suggested_locations,
+)
+
+router = APIRouter()
+
+
+class PutawayConfirmation(BaseModel):
+    location_id: int | None = Field(default=None, gt=0)
+    scanned_code: str | None = Field(default=None, min_length=1, max_length=80)
+    override_reason: str = Field(default="", max_length=240)
+
+    @model_validator(mode="after")
+    def require_one_destination(self):
+        if (self.location_id is None) == (self.scanned_code is None):
+            raise ValueError("Provide either a location ID or a scanned location code")
+        return self
+
+
+class StockMove(BaseModel):
+    batch_id: int = Field(gt=0)
+    from_location_id: int = Field(gt=0)
+    to_location_id: int = Field(gt=0)
+    quantity: int = Field(gt=0)
+    reason: str = Field(min_length=3, max_length=240)
+
+
+class CartonContentsInput(BaseModel):
+    items: list[dict]
+
+
+class CartonLocationInput(BaseModel):
+    location_id: int = Field(gt=0)
+    override_reason: str = Field(default="", max_length=240)
+
+
+def _can_override(request: Request) -> bool:
+    permissions = set(json.loads(request.state.role.permissions))
+    return "*" in permissions or "master:write" in permissions or "users:manage" in permissions
+
+
+def _eligible_location(db: Session, location_id: int) -> WarehouseLocation:
+    location = db.get(WarehouseLocation, location_id)
+    if location is None or not location.active:
+        raise HTTPException(422, "Destination location is missing or inactive")
+    if location.level not in {"BIN", "LOCATION", "MIXED"}:
+        raise HTTPException(422, "Stock must be assigned to an active bin, location, or mixed-carton location")
+    if location.level != "MIXED" and db.scalar(select(WarehouseLocation.id).where(
+        WarehouseLocation.parent_id == location.id,
+        WarehouseLocation.active.is_(True),
+    )):
+        raise HTTPException(422, "Select a leaf bin or location; this location has active child locations")
+    return location
+
+
+def _check_section_override(
+    db: Session,
+    request: Request,
+    location: WarehouseLocation,
+    expected_letter: str | None,
+    reason: str,
+) -> None:
+    actual_letter = section_for_location(db, location)
+    if expected_letter is not None and actual_letter == expected_letter:
+        return
+    if not _can_override(request):
+        raise HTTPException(403, "An authorized warehouse manager must approve a cross-section location")
+    if not reason.strip():
+        raise HTTPException(422, "Enter an override reason for this location assignment")
+
+
+def _balance(db: Session, batch_id: int, location_id: int) -> InventoryLocationBalance:
+    row = db.scalar(select(InventoryLocationBalance).where(
+        InventoryLocationBalance.batch_id == batch_id,
+        InventoryLocationBalance.location_id == location_id,
+    ))
+    if row is None:
+        row = InventoryLocationBalance(batch_id=batch_id, location_id=location_id, quantity=0)
+        db.add(row)
+        db.flush()
+    return row
+
+
+def _legacy_source_balance(db: Session, batch: Batch, source: WarehouseLocation) -> InventoryLocationBalance:
+    existing = db.scalar(select(InventoryLocationBalance.id).where(
+        InventoryLocationBalance.batch_id == batch.id,
+    ))
+    if existing is None:
+        balance = _balance(db, batch.id, source.id)
+        balance.quantity = batch.quantity
+        db.add(LocationMovement(
+            batch_id=batch.id,
+            to_location_id=source.id,
+            quantity=batch.quantity,
+            movement_type="LEGACY_LOCATION_IMPORT",
+            reference=f"BATCH-{batch.id}",
+            reason="Imported the existing batch location into location-level inventory",
+            created_by="system",
+        ))
+        db.flush()
+        return balance
+    return _balance(db, batch.id, source.id)
+
+
+@router.get("/storage/suggestions")
+def storage_suggestions(
+    product_id: int | None = None,
+    name: str | None = None,
+    warehouse_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    product = db.get(Product, product_id) if product_id else None
+    if product_id and product is None:
+        raise HTTPException(404, "Product not found")
+    product_name = product.name if product else (name or "").strip()
+    if not product_name:
+        raise HTTPException(422, "Provide a product ID or medicine name")
+    return suggested_locations(
+        db,
+        product_name,
+        product.storage_section if product else None,
+        warehouse_id,
+    )
+
+
+@router.get("/storage/locations")
+def storage_locations(db: Session = Depends(get_db)):
+    return [
+        location_dict(db, location)
+        for location in db.scalars(select(WarehouseLocation).order_by(WarehouseLocation.code)).all()
+    ]
+
+
+@router.get("/storage/overview")
+def storage_overview(db: Session = Depends(get_db)):
+    products = db.scalars(select(Product).where(Product.active.is_(True))).all()
+    batches = db.scalars(select(Batch)).all()
+    locations = db.scalars(select(WarehouseLocation).where(WarehouseLocation.active.is_(True))).all()
+    balances = db.scalars(select(InventoryLocationBalance).where(InventoryLocationBalance.quantity > 0)).all()
+    location_qty: dict[int, int] = {}
+    batch_qty: dict[int, int] = {}
+    for balance in balances:
+        location_qty[balance.location_id] = location_qty.get(balance.location_id, 0) + balance.quantity
+        batch_qty[balance.batch_id] = batch_qty.get(balance.batch_id, 0) + balance.quantity
+    products_by_id = {item.id: item for item in products}
+    batches_by_id = {item.id: item for item in batches}
+    section_locations: dict[str, set[int]] = {letter: set() for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+    for location in locations:
+        letter = section_for_location(db, location)
+        if letter in section_locations:
+            section_locations[letter].add(location.id)
+    cartons = db.scalars(select(GrnCarton)).all()
+    pending = db.scalars(select(PutawayTask).where(PutawayTask.status == "PENDING")).all()
+    result = []
+    today = date.today()
+    for letter, location_ids in section_locations.items():
+        section_product_ids = {
+            product.id for product in products
+            if product_storage_letter(product) == letter
+        }
+        section_batch_ids = {
+            batch.id for batch in batches
+            if batch.product_id in section_product_ids
+        }
+        occupied = sum(1 for location_id in location_ids if location_qty.get(location_id, 0) > 0)
+        section_cartons = [
+            carton for carton in cartons
+            if carton.location_id in location_ids
+        ]
+        low_stock = sum(
+            1 for product in products
+            if product.id in section_product_ids
+            and product.reorder_level > 0
+            and sum(batch.quantity for batch in batches if batch.product_id == product.id) < product.reorder_level
+        )
+        near_expiry = sum(
+            1 for batch in batches
+            if batch.id in section_batch_ids
+            and today <= batch.expiry_date <= today + timedelta(days=90)
+            and batch.quantity > 0
+        )
+        result.append({
+            "letter": letter,
+            "products": len(section_product_ids),
+            "cartons": len(section_cartons),
+            "available_stock": sum(
+                balance.quantity for balance in balances
+                if balance.location_id in location_ids
+            ),
+            "occupied_locations": occupied,
+            "empty_locations": max(len(location_ids) - occupied, 0),
+            "low_stock_alerts": low_stock,
+            "near_expiry_items": near_expiry,
+            "pending_putaway": sum(1 for task in pending if task.suggested_section == letter),
+            "locations": len(location_ids),
+        })
+    return result
+
+
+@router.get("/storage/search")
+def search_storage(q: str = "", db: Session = Depends(get_db)):
+    term = q.strip()
+    if not term:
+        return []
+    pattern = f"%{term}%"
+    products = db.scalars(select(Product).where(
+        Product.name.ilike(pattern) | Product.code.ilike(pattern)
+    ).order_by(Product.name).limit(50)).all()
+    batches = db.scalars(select(Batch).where(Batch.batch_number.ilike(pattern)).limit(50)).all()
+    locations = db.scalars(select(WarehouseLocation).where(
+        WarehouseLocation.code.ilike(pattern) | WarehouseLocation.name.ilike(pattern)
+    ).limit(50)).all()
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.carton_code.ilike(pattern)).limit(50)).all()
+    result = []
+    for product in products:
+        result.append({
+            "type": "PRODUCT",
+            "product": product.name,
+            "product_code": product.code,
+            "section": product_storage_letter(product),
+            "locations": [
+                location_dict(db, db.get(WarehouseLocation, balance.location_id))
+                for balance in db.scalars(
+                    select(InventoryLocationBalance).join(Batch)
+                    .where(Batch.product_id == product.id, InventoryLocationBalance.quantity > 0)
+                ).all()
+                if db.get(WarehouseLocation, balance.location_id)
+            ],
+        })
+    for batch in batches:
+        product = db.get(Product, batch.product_id)
+        balances = db.scalars(select(InventoryLocationBalance).where(
+            InventoryLocationBalance.batch_id == batch.id,
+            InventoryLocationBalance.quantity > 0,
+        )).all()
+        result.append({
+            "type": "BATCH",
+            "product": product.name if product else "",
+            "product_code": product.code if product else "",
+            "batch": batch.batch_number,
+            "expiry_date": batch.expiry_date.isoformat(),
+            "quantity": batch.quantity,
+            "section": product_storage_letter(product) if product else None,
+            "locations": [location_dict(db, db.get(WarehouseLocation, row.location_id)) for row in balances],
+        })
+    for location in locations:
+        result.append({"type": "LOCATION", **location_dict(db, location)})
+    for carton in cartons:
+        location = db.get(WarehouseLocation, carton.location_id) if carton.location_id else None
+        result.append({
+            "type": "CARTON",
+            "carton_id": carton.id,
+            "carton_code": carton.carton_code,
+            "status": carton.status,
+            "mixed": carton.mixed,
+            "location": location_dict(db, location) if location else None,
+        })
+    return result
+
+
+@router.get("/storage/putaway")
+def pending_putaway(db: Session = Depends(get_db)):
+    tasks = db.scalars(select(PutawayTask).order_by(PutawayTask.created_at.desc())).all()
+    result = []
+    for task in tasks:
+        batch = db.get(Batch, task.batch_id)
+        product = db.get(Product, batch.product_id) if batch else None
+        result.append({
+            "id": task.id,
+            "document_id": task.document_id,
+            "grn_line_id": task.grn_line_id,
+            "batch_id": task.batch_id,
+            "product": product.name if product else "",
+            "product_code": product.code if product else "",
+            "batch": batch.batch_number if batch else "",
+            "expiry_date": batch.expiry_date.isoformat() if batch else "",
+            "quantity": task.quantity,
+            "suggested_section": task.suggested_section,
+            "suggested_location": location_dict(db, db.get(WarehouseLocation, task.suggested_location_id)) if task.suggested_location_id else None,
+            "destination_location": location_dict(db, db.get(WarehouseLocation, task.destination_location_id)) if task.destination_location_id else None,
+            "status": task.status,
+            "override_reason": task.override_reason,
+        })
+    return result
+
+
+@router.post("/storage/putaway/{task_id}/confirm")
+def confirm_putaway(
+    task_id: int,
+    payload: PutawayConfirmation,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    task = db.get(PutawayTask, task_id)
+    if task is None:
+        raise HTTPException(404, "Putaway task not found")
+    if task.status == "COMPLETED":
+        raise HTTPException(409, "This putaway task is already complete")
+    location = (
+        db.get(WarehouseLocation, payload.location_id)
+        if payload.location_id is not None
+        else db.scalar(select(WarehouseLocation).where(WarehouseLocation.code == payload.scanned_code))
+    )
+    if location is None:
+        raise HTTPException(404, "Scanned or selected location was not found")
+    location = _eligible_location(db, location.id)
+    batch = db.get(Batch, task.batch_id)
+    product = db.get(Product, batch.product_id)
+    _check_section_override(
+        db, request, location, task.suggested_section, payload.override_reason,
+    )
+    currently_located = db.scalar(select(func.coalesce(func.sum(InventoryLocationBalance.quantity), 0)).where(
+        InventoryLocationBalance.batch_id == batch.id,
+    )) or 0
+    if task.quantity > batch.quantity - currently_located:
+        raise HTTPException(409, "Putaway quantity exceeds the batch's unlocated stock")
+    balance = _balance(db, batch.id, location.id)
+    balance.quantity += task.quantity
+    task.destination_location_id = location.id
+    task.status = "COMPLETED"
+    task.confirmed_by = request.state.user.username
+    task.override_reason = payload.override_reason.strip()
+    task.completed_at = utcnow()
+    db.add(LocationMovement(
+        batch_id=batch.id,
+        to_location_id=location.id,
+        quantity=task.quantity,
+        movement_type="PUTAWAY",
+        reference=f"GRN-{task.document_id}",
+        reason=task.override_reason or "Confirmed alphabetical putaway",
+        created_by=request.state.user.username,
+    ))
+    if not batch.location:
+        batch.location = location.code
+    db.commit()
+    return {"id": task.id, "status": task.status, "location": location_dict(db, location)}
+
+
+@router.post("/storage/move")
+def move_stock(payload: StockMove, request: Request, db: Session = Depends(get_db)):
+    batch = db.get(Batch, payload.batch_id)
+    if batch is None:
+        raise HTTPException(404, "Batch not found")
+    source = _eligible_location(db, payload.from_location_id)
+    destination = _eligible_location(db, payload.to_location_id)
+    if source.warehouse_id != destination.warehouse_id:
+        raise HTTPException(422, "A stock movement cannot cross warehouses")
+    product = db.get(Product, batch.product_id)
+    _check_section_override(
+        db, request, destination, product_storage_letter(product), payload.reason,
+    )
+    source_balance = _legacy_source_balance(db, batch, source)
+    if source_balance.quantity < payload.quantity:
+        raise HTTPException(409, "Requested movement exceeds the source location's batch quantity")
+    source_balance.quantity -= payload.quantity
+    destination_balance = _balance(db, batch.id, destination.id)
+    destination_balance.quantity += payload.quantity
+    db.add(LocationMovement(
+        batch_id=batch.id,
+        from_location_id=source.id,
+        to_location_id=destination.id,
+        quantity=payload.quantity,
+        movement_type="RELOCATION",
+        reference=f"BATCH-{batch.id}",
+        reason=payload.reason,
+        created_by=request.state.user.username,
+    ))
+    db.commit()
+    return {"batch_id": batch.id, "quantity": payload.quantity, "from": location_dict(db, source), "to": location_dict(db, destination)}
+
+
+@router.get("/storage/movements")
+def location_movements(db: Session = Depends(get_db)):
+    movements = db.scalars(select(LocationMovement).order_by(LocationMovement.id.desc()).limit(500)).all()
+    return [{
+        "id": item.id,
+        "batch_id": item.batch_id,
+        "batch": db.get(Batch, item.batch_id).batch_number,
+        "product": db.get(Product, db.get(Batch, item.batch_id).product_id).name,
+        "from_location": location_dict(db, db.get(WarehouseLocation, item.from_location_id)) if item.from_location_id else None,
+        "to_location": location_dict(db, db.get(WarehouseLocation, item.to_location_id)) if item.to_location_id else None,
+        "quantity": item.quantity,
+        "movement_type": item.movement_type,
+        "reference": item.reference,
+        "reason": item.reason,
+        "created_by": item.created_by,
+        "created_at": item.created_at.isoformat(),
+    } for item in movements]
+
+
+@router.put("/storage/cartons/{carton_id}/contents")
+def set_carton_contents(
+    carton_id: int,
+    payload: CartonContentsInput,
+    db: Session = Depends(get_db),
+):
+    carton = db.get(GrnCarton, carton_id)
+    if carton is None:
+        raise HTTPException(404, "Carton not found")
+    document = db.get(Document, carton.document_id)
+    if document is None or document.status != "RECEIVING":
+        raise HTTPException(409, "Carton contents can only be changed while its GRN is awaiting receipt")
+    line_ids = set()
+    clean_items = []
+    for raw_item in payload.items:
+        try:
+            line_id = int(raw_item["grn_line_id"])
+            quantity = int(raw_item["quantity"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(422, "Each carton item needs a GRN line ID and positive quantity")
+        if line_id in line_ids or quantity <= 0:
+            raise HTTPException(422, "Carton items must be unique and have positive quantities")
+        line_ids.add(line_id)
+        line = db.scalar(select(GrnLineItem).where(
+            GrnLineItem.id == line_id,
+            GrnLineItem.document_id == carton.document_id,
+        ))
+        if line is None:
+            raise HTTPException(422, "A carton item does not belong to this GRN")
+        assigned_elsewhere = db.scalar(select(func.coalesce(func.sum(GrnCartonItem.quantity), 0)).join(
+            GrnCarton, GrnCarton.id == GrnCartonItem.carton_id,
+        ).where(
+            GrnCartonItem.grn_line_id == line_id,
+            GrnCarton.id != carton.id,
+        )) or 0
+        if assigned_elsewhere + quantity > line.expected_quantity:
+            raise HTTPException(409, "Carton item quantity exceeds the GRN line quantity")
+        clean_items.append((line_id, quantity))
+    db.query(GrnCartonItem).filter(GrnCartonItem.carton_id == carton.id).delete()
+    for line_id, quantity in clean_items:
+        db.add(GrnCartonItem(carton_id=carton.id, grn_line_id=line_id, quantity=quantity))
+    letters = {
+        product_storage_letter(db.get(Product, db.get(GrnLineItem, line_id).product_id))
+        for line_id, _ in clean_items
+    }
+    carton.mixed = len(letters) > 1 or None in letters
+    if carton.mixed:
+        carton.location_id = None
+    db.commit()
+    return {"carton_id": carton.id, "mixed": carton.mixed, "items": len(clean_items)}
+
+
+@router.post("/storage/cartons/{carton_id}/location")
+def assign_carton_location(
+    carton_id: int,
+    payload: CartonLocationInput,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    carton = db.get(GrnCarton, carton_id)
+    if carton is None:
+        raise HTTPException(404, "Carton not found")
+    location = _eligible_location(db, payload.location_id)
+    contents = db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id == carton.id)).all()
+    if not contents:
+        raise HTTPException(409, "Assign and verify carton contents before choosing a storage location")
+    letters = set()
+    for item in contents:
+        line = db.get(GrnLineItem, item.grn_line_id)
+        product = db.get(Product, line.product_id)
+        letters.add(product_storage_letter(product))
+    mixed = len(letters) > 1 or None in letters
+    if mixed and location.level != "MIXED":
+        raise HTTPException(422, "A mixed-product carton must be assigned to a designated MIXED location")
+    if not mixed and location.level == "MIXED":
+        raise HTTPException(422, "Use a medicine section location for a single-section carton")
+    expected = next(iter(letters)) if letters else None
+    if not mixed:
+        _check_section_override(db, request, location, expected, payload.override_reason)
+    if carton.location_id != location.id:
+        db.add(CartonLocationMovement(
+            carton_id=carton.id,
+            from_location_id=carton.location_id,
+            to_location_id=location.id,
+            reason=payload.override_reason.strip() or ("Mixed carton assigned to designated storage" if mixed else "Alphabetical carton putaway"),
+            created_by=request.state.user.username,
+        ))
+    carton.mixed = mixed
+    carton.location_id = location.id
+    db.commit()
+    return {"carton_id": carton.id, "mixed": carton.mixed, "location": location_dict(db, location)}
+
+
+@router.get("/storage/cartons/{carton_id}/movements")
+def carton_location_history(carton_id: int, db: Session = Depends(get_db)):
+    if db.get(GrnCarton, carton_id) is None:
+        raise HTTPException(404, "Carton not found")
+    movements = db.scalars(select(CartonLocationMovement).where(
+        CartonLocationMovement.carton_id == carton_id,
+    ).order_by(CartonLocationMovement.id.desc())).all()
+    return [{
+        "id": item.id,
+        "from_location": location_dict(db, db.get(WarehouseLocation, item.from_location_id)) if item.from_location_id else None,
+        "to_location": location_dict(db, db.get(WarehouseLocation, item.to_location_id)),
+        "reason": item.reason,
+        "created_by": item.created_by,
+        "created_at": item.created_at.isoformat(),
+    } for item in movements]
+
+
+@router.get("/storage/cartons/{carton_id}")
+def get_carton(carton_id: int, db: Session = Depends(get_db)):
+    carton = db.get(GrnCarton, carton_id)
+    if carton is None:
+        raise HTTPException(404, "Carton not found")
+    items = []
+    for row in db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id == carton.id)).all():
+        line = db.get(GrnLineItem, row.grn_line_id)
+        product = db.get(Product, line.product_id)
+        batch = db.get(Batch, line.batch_id)
+        items.append({
+            "product": product.name,
+            "product_code": product.code,
+            "batch": batch.batch_number,
+            "expiry_date": batch.expiry_date.isoformat(),
+            "quantity": row.quantity,
+            "section": product_storage_letter(product),
+        })
+    document = db.get(Document, carton.document_id)
+    location = db.get(WarehouseLocation, carton.location_id) if carton.location_id else None
+    return {
+        "id": carton.id,
+        "carton_code": carton.carton_code,
+        "grn_id": carton.document_id,
+        "invoice_number": document.invoice_number if document else "",
+        "status": carton.status,
+        "mixed": carton.mixed,
+        "location": location_dict(db, location) if location else None,
+        "items": items,
+    }
+
+
+@router.get("/storage/cartons")
+def list_cartons(db: Session = Depends(get_db)):
+    cartons = db.scalars(select(GrnCarton).order_by(GrnCarton.id.desc())).all()
+    return [get_carton(carton.id, db) for carton in cartons]
+
+
+@router.get("/storage/cartons/{carton_id}/qr")
+def carton_qr(carton_id: int, db: Session = Depends(get_db)):
+    carton = db.get(GrnCarton, carton_id)
+    if carton is None:
+        raise HTTPException(404, "Carton not found")
+    image = qrcode.make(json.dumps({
+        "type": "CARTON",
+        "carton_id": carton.id,
+        "carton_code": carton.carton_code,
+    }, separators=(",", ":")))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    buffer.seek(0)
+    return StreamingResponse(buffer, media_type="image/png")

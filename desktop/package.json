@@ -1,0 +1,19 @@
+{
+  "name": "care-formulation-pharma-wms",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Care Formulation Pharma WMS desktop application",
+  "main": "main.cjs",
+  "scripts": {
+    "dev": "electron .",
+    "build": "electron-builder --config electron-builder.yml --win nsis"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "minimatch": "^11.0.10",
+    "tar": "^8.1.2"
+  }
+}

@@ -1,0 +1,15 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+sqlalchemy==2.0.40
+pydantic==2.11.3
+python-multipart==0.0.20
+pymupdf==1.25.5
+pillow==11.2.1
+qrcode[pil]==8.1
+pytesseract==0.3.13
+PyJWT==2.10.1
+pwdlib[argon2]==0.2.1
+python-dotenv==1.1.0
+pyinstaller==6.13.0
+pytest==8.3.5
+httpx==0.28.1
