@@ -2,6 +2,8 @@ const { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol } = require("el
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
+const { registerPrinterIpc } = require("./printer/index.cjs");
+let printerIntegration;
 
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:18080/api/v1";
 const DEV_SERVER_URL = process.env.WMS_DEV_SERVER_URL || "http://127.0.0.1:5173";
@@ -144,6 +146,7 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   protocol.handle("wms", serveFrontend);
+  printerIntegration = registerPrinterIpc({ app, ipcMain, devServerUrl: DEV_SERVER_URL });
   installApplicationMenu();
   try {
     await createWindow();
@@ -155,3 +158,5 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => app.quit());
+
+app.on("before-quit", () => printerIntegration?.shutdown());

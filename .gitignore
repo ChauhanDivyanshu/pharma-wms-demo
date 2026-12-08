@@ -127,3 +127,69 @@ Desktop.ini
 # Required desktop application icon
 !/desktop/assets/
 !/desktop/assets/app.ico
+
+# Required supplied printer runtime (not a generated application installer)
+!/desktop/printer-service/ZMPrintService/ZMPrintService.exe
+
+# Local source archive
+/pharma-wms-source.zip
+
+# Dependencies and Python caches
+node_modules/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.tsbuildinfo
+
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Local databases and their temporary files
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Runtime files
+*.log
+/backend/data/backups/
+/backend/uploads/
+/backend/logs/
+
+# Generated frontend and desktop output
+/frontend/dist/
+/desktop/build/
+/desktop/dist/
+/desktop/release/
+/desktop/release-frontend/
+
+# Required desktop icon
+!/desktop/assets/
+!/desktop/assets/app.ico
+
+# Required SITS printer runtime
+!/desktop/printer-service/
+!/desktop/printer-service/ZMPrintService/
+!/desktop/printer-service/ZMPrintService/ZMPrintService.exe
+!/desktop/printer-service/ZMPrintService/ZMPCL.dll
+!/desktop/printer-service/ZMPrintService/ZMPrintService.exe.config
+!/desktop/printer-service/ZMPrintService/ZMPrintService.ini
+# ==========================================
+# WMS Runtime Data
+# ==========================================
+
+/backend/data/
+/backend/uploads/
+/backend/logs/
+
+# Local source archives
+/pharma-wms-source.zip
+/pharma-wms-restructured.zip
+/pharma-wms-rfid-roll-update.zip

@@ -3,10 +3,15 @@ from datetime import date
 
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
-from app.models import Batch, Customer, Product, Supplier, Warehouse, WarehouseLocation
+from app.models import (
+    Batch, Customer, GrnLineItem, InventoryLocationBalance, LedgerMovement,
+    LocationMovement, Product, PutawayTask, RfidTag, SalesOrderLine,
+    StockReservation, Supplier, Warehouse, WarehouseLocation,
+)
 
 router = APIRouter()
 
@@ -280,15 +285,27 @@ def update_product(product_id: int, payload: ProductPatch, db: Session = Depends
 
 
 @router.delete("/products/{product_id}")
-def archive_product(product_id: int, db: Session = Depends(get_db)):
+def delete_product(product_id: int, db: Session = Depends(get_db)):
     product = db.get(Product, product_id)
     if product is None:
         raise HTTPException(404, "Product not found")
-    if db.scalar(select(Product.id).where(Product.id == product_id)) is None:
-        raise HTTPException(404, "Product not found")
-    product.active = False
-    db.commit()
-    return {"id": product.id, "active": product.active}
+    if db.scalar(select(Batch.id).where(Batch.product_id == product_id).limit(1)) is not None:
+        raise HTTPException(409, "Cannot delete a product with batch records. Deactivate it to preserve history.")
+    if db.scalar(select(GrnLineItem.id).where(GrnLineItem.product_id == product_id).limit(1)) is not None:
+        raise HTTPException(409, "Cannot delete a product referenced by receiving history. Deactivate it instead.")
+    if db.scalar(select(LedgerMovement.id).where(LedgerMovement.product_id == product_id).limit(1)) is not None:
+        raise HTTPException(409, "Cannot delete a product referenced by stock ledger history. Deactivate it instead.")
+    if db.scalar(select(RfidTag.id).where(RfidTag.product_id == product_id).limit(1)) is not None:
+        raise HTTPException(409, "Cannot delete a product with RFID tags. Deactivate it instead.")
+    if db.scalar(select(SalesOrderLine.id).where(SalesOrderLine.product_id == product_id).limit(1)) is not None:
+        raise HTTPException(409, "Cannot delete a product referenced by sales history. Deactivate it instead.")
+    try:
+        db.delete(product)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Cannot delete a product linked to existing records. Deactivate it instead.") from exc
+    return {"id": product_id, "deleted": True}
 
 
 def _product_dict(product: Product):
@@ -337,6 +354,34 @@ def create_batch(payload: BatchCreate, db: Session = Depends(get_db)):
             "manufacturing_date": batch.manufacturing_date.isoformat() if batch.manufacturing_date else None,
             "expiry_date": batch.expiry_date.isoformat(), "quantity": batch.quantity,
             "quality_status": batch.quality_status, "location": batch.location}
+
+
+@router.delete("/batches/{batch_id}")
+def delete_batch(batch_id: int, db: Session = Depends(get_db)):
+    batch = db.get(Batch, batch_id)
+    if batch is None:
+        raise HTTPException(404, "Batch not found")
+    if batch.quantity != 0:
+        raise HTTPException(409, "Cannot delete a batch with on-hand stock. Keep it for inventory history.")
+    references = (
+        (GrnLineItem, GrnLineItem.batch_id, "receiving history"),
+        (InventoryLocationBalance, InventoryLocationBalance.batch_id, "location balances"),
+        (LocationMovement, LocationMovement.batch_id, "location movement history"),
+        (PutawayTask, PutawayTask.batch_id, "putaway history"),
+        (LedgerMovement, LedgerMovement.batch_id, "stock ledger history"),
+        (RfidTag, RfidTag.batch_id, "RFID tags"),
+        (StockReservation, StockReservation.batch_id, "stock reservations"),
+    )
+    for model, batch_column, history_name in references:
+        if db.scalar(select(model.id).where(batch_column == batch_id).limit(1)) is not None:
+            raise HTTPException(409, f"Cannot delete a batch referenced by {history_name}. Keep it for audit history.")
+    try:
+        db.delete(batch)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Cannot delete a batch linked to existing records. Keep it for audit history.") from exc
+    return {"id": batch_id, "deleted": True}
 
 
 @router.patch("/batches/{batch_id}")

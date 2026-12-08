@@ -5,17 +5,18 @@ from datetime import date, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 import qrcode
 
 from app.database.session import get_db
 from app.models import (
-    Batch, CartonLocationMovement, Document, GrnCarton, GrnCartonItem, GrnLineItem,
+    Batch, CartonLocationMovement, CartonStockBalance, Document, GrnCarton, GrnCartonItem, GrnLineItem,
     InventoryLocationBalance, LocationMovement, Product, PutawayTask,
-    WarehouseLocation,
+    StockReservation, WarehouseLocation,
 )
 from app.models.entities import utcnow
+from app.services.receiving_service import carton_dict, carton_printable, lock_receiving
 from app.services.storage_service import (
     location_dict, product_storage_letter, section_for_location, suggested_locations,
 )
@@ -50,6 +51,11 @@ class CartonContentsInput(BaseModel):
 class CartonLocationInput(BaseModel):
     location_id: int = Field(gt=0)
     override_reason: str = Field(default="", max_length=240)
+
+
+class CartonMove(BaseModel):
+    location_id: int = Field(gt=0)
+    reason: str = Field(min_length=3, max_length=240)
 
 
 def _can_override(request: Request) -> bool:
@@ -218,6 +224,22 @@ def storage_overview(db: Session = Depends(get_db)):
 @router.get("/storage/search")
 def search_storage(q: str = "", db: Session = Depends(get_db)):
     term = q.strip()
+    carton_id = None
+    if term.startswith("WMS:CARTON:") and term.removeprefix("WMS:CARTON:").isdigit():
+        carton_id = int(term.removeprefix("WMS:CARTON:"))
+    elif term.startswith("{"):
+        try:
+            payload = json.loads(term)
+            if payload.get("type") == "CARTON":
+                carton_id = int(payload.get("carton_id"))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    if carton_id is not None:
+        carton = db.get(GrnCarton, carton_id)
+        return [{"type": "CARTON", **get_carton(carton.id, db)}] if carton else []
+    tagged = db.scalar(select(GrnCarton).where(GrnCarton.epc == term.upper())) if term else None
+    if tagged:
+        return [{"type": "CARTON", **get_carton(tagged.id, db)}]
     if not term:
         return []
     pattern = f"%{term}%"
@@ -285,6 +307,7 @@ def pending_putaway(db: Session = Depends(get_db)):
         product = db.get(Product, batch.product_id) if batch else None
         result.append({
             "id": task.id,
+            "carton_id": task.carton_id,
             "document_id": task.document_id,
             "grn_line_id": task.grn_line_id,
             "batch_id": task.batch_id,
@@ -302,18 +325,32 @@ def pending_putaway(db: Session = Depends(get_db)):
     return result
 
 
-@router.post("/storage/putaway/{task_id}/confirm")
-def confirm_putaway(
+def _confirm_putaway(
     task_id: int,
     payload: PutawayConfirmation,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Session,
 ):
-    task = db.get(PutawayTask, task_id)
-    if task is None:
+    db.flush()
+    candidate = db.get(PutawayTask, task_id)
+    if candidate is None:
         raise HTTPException(404, "Putaway task not found")
-    if task.status == "COMPLETED":
+    # Lock a shared carton before any individual task/batch. Different contents
+    # cannot concurrently place the same physical carton in different bins.
+    if candidate.carton_id:
+        db.execute(update(GrnCarton).where(GrnCarton.id == candidate.carton_id).values(
+            status=GrnCarton.status).execution_options(synchronize_session=False))
+    changed = db.execute(update(PutawayTask).where(
+        PutawayTask.id == task_id, PutawayTask.status == "PENDING",
+    ).values(status="PENDING").execution_options(synchronize_session=False))
+    if changed.rowcount != 1:
+        if db.get(PutawayTask, task_id) is None:
+            raise HTTPException(404, "Putaway task not found")
         raise HTTPException(409, "This putaway task is already complete")
+    db.expire_all()
+    task = db.get(PutawayTask, task_id)
+    db.execute(update(Batch).where(Batch.id == task.batch_id).values(quantity=Batch.quantity))
+    db.expire_all()
     location = (
         db.get(WarehouseLocation, payload.location_id)
         if payload.location_id is not None
@@ -324,9 +361,17 @@ def confirm_putaway(
     location = _eligible_location(db, location.id)
     batch = db.get(Batch, task.batch_id)
     product = db.get(Product, batch.product_id)
-    _check_section_override(
-        db, request, location, task.suggested_section, payload.override_reason,
-    )
+    linked_carton = db.get(GrnCarton, task.carton_id) if task.carton_id else None
+    if linked_carton:
+        completed_locations = db.scalars(select(PutawayTask.destination_location_id).where(
+            PutawayTask.carton_id == linked_carton.id, PutawayTask.status == "COMPLETED")).all()
+        if any(value != location.id for value in completed_locations):
+            raise HTTPException(409, "All contents of one carton must use the same physical location")
+    if linked_carton and linked_carton.mixed:
+        if location.level != "MIXED":
+            raise HTTPException(422, "Mixed cartons require a designated mixed location")
+    else:
+        _check_section_override(db, request, location, task.suggested_section, payload.override_reason)
     currently_located = db.scalar(select(func.coalesce(func.sum(InventoryLocationBalance.quantity), 0)).where(
         InventoryLocationBalance.batch_id == batch.id,
     )) or 0
@@ -334,6 +379,18 @@ def confirm_putaway(
         raise HTTPException(409, "Putaway quantity exceeds the batch's unlocated stock")
     balance = _balance(db, batch.id, location.id)
     balance.quantity += task.quantity
+    carton_stock = (
+        db.scalar(select(CartonStockBalance).where(
+            CartonStockBalance.carton_id == task.carton_id,
+            CartonStockBalance.batch_id == batch.id,
+        ))
+        if task.carton_id
+        else None
+    )
+    if carton_stock is not None:
+        if carton_stock.location_id not in {None, location.id}:
+            raise HTTPException(409, "Current carton stock is assigned to a different location")
+        carton_stock.location_id = location.id
     task.destination_location_id = location.id
     task.status = "COMPLETED"
     task.confirmed_by = request.state.user.username
@@ -350,8 +407,25 @@ def confirm_putaway(
     ))
     if not batch.location:
         batch.location = location.code
-    db.commit()
+    db.flush()
+    if task.carton_id:
+        carton = db.get(GrnCarton, task.carton_id)
+        remaining = db.scalar(select(func.count(PutawayTask.id)).where(
+            PutawayTask.carton_id == task.carton_id, PutawayTask.status == "PENDING")) or 0
+        if carton and not remaining:
+            db.add(CartonLocationMovement(carton_id=carton.id, from_location_id=carton.location_id,
+                to_location_id=location.id, reason="Confirmed physical carton putaway", created_by=request.state.user.username))
+            carton.location_id = location.id
+            carton.status = "STORED"
+    db.flush()
     return {"id": task.id, "status": task.status, "location": location_dict(db, location)}
+
+
+@router.post("/storage/putaway/{task_id}/confirm")
+def confirm_putaway(task_id: int, payload: PutawayConfirmation, request: Request, db: Session = Depends(get_db)):
+    result = _confirm_putaway(task_id, payload, request, db)
+    db.commit()
+    return result
 
 
 @router.post("/storage/move")
@@ -368,8 +442,19 @@ def move_stock(payload: StockMove, request: Request, db: Session = Depends(get_d
         db, request, destination, product_storage_letter(product), payload.reason,
     )
     source_balance = _legacy_source_balance(db, batch, source)
-    if source_balance.quantity < payload.quantity:
-        raise HTTPException(409, "Requested movement exceeds the source location's batch quantity")
+    reserved = db.scalar(select(func.coalesce(func.sum(StockReservation.quantity), 0)).where(
+        StockReservation.batch_id == batch.id,
+        StockReservation.location_id == source.id,
+        StockReservation.status == "RESERVED",
+    )) or 0
+    if source_balance.quantity - reserved < payload.quantity:
+        raise HTTPException(409, "Movement would consume stock reserved or picked for a sales order")
+    mapped_carton_quantity = db.scalar(select(func.coalesce(func.sum(CartonStockBalance.quantity), 0)).where(
+        CartonStockBalance.batch_id == batch.id,
+        CartonStockBalance.location_id == source.id,
+    )) or 0
+    if source_balance.quantity - mapped_carton_quantity < payload.quantity:
+        raise HTTPException(409, "Movement would split mapped carton stock; use a carton-aware relocation")
     source_balance.quantity -= payload.quantity
     destination_balance = _balance(db, batch.id, destination.id)
     destination_balance.quantity += payload.quantity
@@ -406,6 +491,103 @@ def location_movements(db: Session = Depends(get_db)):
     } for item in movements]
 
 
+@router.post("/storage/cartons/{carton_id}/move")
+def move_carton(
+    carton_id: int,
+    payload: CartonMove,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    carton = db.get(GrnCarton, carton_id)
+    if carton is None:
+        raise HTTPException(404, "Carton not found")
+    if carton.status != "STORED" or carton.location_id is None:
+        raise HTTPException(409, "Only a stored carton can be relocated")
+    contents = db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id == carton.id)).all()
+    if not contents:
+        raise HTTPException(409, "Carton contents must be recorded before relocation")
+
+    source = db.get(WarehouseLocation, carton.location_id)
+    destination = _eligible_location(db, payload.location_id)
+    if source is None or source.warehouse_id != destination.warehouse_id:
+        raise HTTPException(422, "A carton movement cannot cross warehouses")
+    if source.id == destination.id:
+        raise HTTPException(422, "Carton is already assigned to this location")
+
+    storage_letters = set()
+    for item in contents:
+        line = db.get(GrnLineItem, item.grn_line_id)
+        if line is None:
+            raise HTTPException(409, "Carton contents refer to a missing receipt line")
+        product = db.get(Product, line.product_id)
+        storage_letters.add(product_storage_letter(product))
+    mixed = len(storage_letters) > 1 or None in storage_letters
+    if mixed and destination.level != "MIXED":
+        raise HTTPException(422, "A mixed-product carton must be moved to a designated MIXED location")
+    if not mixed and destination.level == "MIXED":
+        raise HTTPException(422, "Use a medicine section location for a single-section carton")
+
+    stock_rows = db.scalars(select(CartonStockBalance).where(
+        CartonStockBalance.carton_id == carton.id,
+        CartonStockBalance.quantity > 0,
+    )).all()
+    if not stock_rows:
+        raise HTTPException(409, "Carton has no remaining stock to relocate")
+
+    reason = payload.reason.strip()
+    for stock in stock_rows:
+        if stock.location_id != source.id:
+            raise HTTPException(409, "Carton stock and carton location are inconsistent")
+        batch = db.get(Batch, stock.batch_id)
+        if batch is None:
+            raise HTTPException(409, "Carton stock refers to a missing batch")
+        product = db.get(Product, batch.product_id)
+        if not mixed:
+            _check_section_override(db, request, destination, product_storage_letter(product), reason)
+        reserved = db.scalar(select(func.coalesce(func.sum(StockReservation.quantity), 0)).where(
+            StockReservation.batch_id == batch.id,
+            StockReservation.location_id == source.id,
+            StockReservation.status == "RESERVED",
+        )) or 0
+        source_balance = _balance(db, batch.id, source.id)
+        if source_balance.quantity - reserved < stock.quantity:
+            raise HTTPException(409, "Carton relocation would consume stock reserved or picked for a sales order")
+
+    for stock in stock_rows:
+        batch = db.get(Batch, stock.batch_id)
+        source_balance = _balance(db, batch.id, source.id)
+        destination_balance = _balance(db, batch.id, destination.id)
+        source_balance.quantity -= stock.quantity
+        destination_balance.quantity += stock.quantity
+        stock.location_id = destination.id
+        db.add(LocationMovement(
+            batch_id=batch.id,
+            from_location_id=source.id,
+            to_location_id=destination.id,
+            quantity=stock.quantity,
+            movement_type="CARTON_RELOCATION",
+            reference=f"CARTON-{carton.carton_code}",
+            reason=reason,
+            created_by=request.state.user.username,
+        ))
+
+    db.add(CartonLocationMovement(
+        carton_id=carton.id,
+        from_location_id=source.id,
+        to_location_id=destination.id,
+        reason=reason,
+        created_by=request.state.user.username,
+    ))
+    carton.location_id = destination.id
+    db.commit()
+    return {
+        "carton_id": carton.id,
+        "carton_code": carton.carton_code,
+        "location": location_dict(db, destination),
+        "moved_items": len(stock_rows),
+    }
+
+
 @router.put("/storage/cartons/{carton_id}/contents")
 def set_carton_contents(
     carton_id: int,
@@ -415,15 +597,17 @@ def set_carton_contents(
     carton = db.get(GrnCarton, carton_id)
     if carton is None:
         raise HTTPException(404, "Carton not found")
-    document = db.get(Document, carton.document_id)
-    if document is None or document.status != "RECEIVING":
-        raise HTTPException(409, "Carton contents can only be changed while its GRN is awaiting receipt")
+    document = lock_receiving(db, carton.document_id)
+    if document.carton_mode == "LINE":
+        raise HTTPException(409, "Use carton quantity verification to change this line-mapped carton")
     line_ids = set()
     clean_items = []
     for raw_item in payload.items:
         try:
-            line_id = int(raw_item["grn_line_id"])
-            quantity = int(raw_item["quantity"])
+            line_id = raw_item["grn_line_id"]
+            quantity = raw_item["quantity"]
+            if type(line_id) is not int or type(quantity) is not int:
+                raise ValueError("Whole integer quantities and line IDs are required")
         except (KeyError, TypeError, ValueError):
             raise HTTPException(422, "Each carton item needs a GRN line ID and positive quantity")
         if line_id in line_ids or quantity <= 0:
@@ -441,8 +625,8 @@ def set_carton_contents(
             GrnCartonItem.grn_line_id == line_id,
             GrnCarton.id != carton.id,
         )) or 0
-        if assigned_elsewhere + quantity > line.expected_quantity:
-            raise HTTPException(409, "Carton item quantity exceeds the GRN line quantity")
+        if assigned_elsewhere + quantity > (line.verified_quantity if line.verified_quantity is not None else line.expected_quantity):
+            raise HTTPException(409, "Carton contents exceed the actual verified line quantity")
         clean_items.append((line_id, quantity))
     db.query(GrnCartonItem).filter(GrnCartonItem.carton_id == carton.id).delete()
     for line_id, quantity in clean_items:
@@ -485,6 +669,19 @@ def assign_carton_location(
     expected = next(iter(letters)) if letters else None
     if not mixed:
         _check_section_override(db, request, location, expected, payload.override_reason)
+    document = db.get(Document, carton.document_id)
+    if document and document.carton_mode == "LINE" and document.status != "POSTED":
+        raise HTTPException(409, "Complete the receipt before confirming physical putaway")
+    pending_tasks = db.scalars(select(PutawayTask).where(
+        PutawayTask.carton_id == carton.id, PutawayTask.status == "PENDING")).all()
+    if document and document.status == "POSTED" and pending_tasks:
+        for task in pending_tasks:
+            _confirm_putaway(task.id, PutawayConfirmation(location_id=location.id,
+                override_reason=payload.override_reason), request, db)
+        db.commit()
+        return {"carton_id": carton.id, "mixed": carton.mixed, "location": location_dict(db, location), "status": "STORED"}
+    if document and document.status == "POSTED" and carton.status == "STORED" and carton.location_id != location.id:
+        raise HTTPException(409, "Use stock movement for an already stored carton; changing its label cannot move inventory")
     if carton.location_id != location.id:
         db.add(CartonLocationMovement(
             carton_id=carton.id,
@@ -537,8 +734,12 @@ def get_carton(carton_id: int, db: Session = Depends(get_db)):
     document = db.get(Document, carton.document_id)
     location = db.get(WarehouseLocation, carton.location_id) if carton.location_id else None
     return {
+        **carton_dict(db, carton),
         "id": carton.id,
         "carton_code": carton.carton_code,
+        "grn_number": f"GRN-{carton.document_id:05d}",
+        "grn_status": document.status if document else "",
+        "label_available": carton_printable(db, carton),
         "grn_id": carton.document_id,
         "invoice_number": document.invoice_number if document else "",
         "status": carton.status,
@@ -559,11 +760,9 @@ def carton_qr(carton_id: int, db: Session = Depends(get_db)):
     carton = db.get(GrnCarton, carton_id)
     if carton is None:
         raise HTTPException(404, "Carton not found")
-    image = qrcode.make(json.dumps({
-        "type": "CARTON",
-        "carton_id": carton.id,
-        "carton_code": carton.carton_code,
-    }, separators=(",", ":")))
+    from app.api.v1.labels import _carton_label
+    label = _carton_label(db, carton_id)
+    image = qrcode.make(label["qr_payload"])
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     buffer.seek(0)

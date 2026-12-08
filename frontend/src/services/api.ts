@@ -204,17 +204,136 @@ export interface RfidTag {
 
 export interface SalesOrder {
   id: number;
+  order_id: number;
   order_number: string;
+  document_number: string;
+  document_date: string | null;
+  customer_id: number | null;
   customer_name: string;
+  customer_address: string;
+  source_type: string;
+  source_document_id: number | null;
+  warehouse_id: number | null;
   allocation_strategy: "FEFO" | "FIFO";
   status: string;
+  version: number;
+  reference: string;
+  remarks: string;
   created_at: string;
+  updated_at: string | null;
+  last_activity: {action: string; actor: string; created_at: string} | null;
+  line_count: number;
+  required_quantity: number;
+  allocated_quantity: number;
+  picked_quantity: number;
+  remaining_quantity: number;
+  dispatch: {
+    dispatch_number: string;
+    status: string;
+    dispatched_by: string | null;
+    created_at: string;
+  } | null;
   lines: {
+    id: number;
+    line_id: number;
+    line_number: number;
     product_id: number;
+    product_code: string;
     product: string;
+    pack: string;
+    batch_constraint: string | null;
     quantity: number;
-    allocations: { batch: string; expiry_date: string; quantity: number; location: {id:number;code:string;name:string;section:string|null}|null }[];
+    required_quantity: number;
+    allocated_quantity: number;
+    picked_quantity: number;
+    remaining_quantity: number;
+    allocations: {
+      id: number;
+      reservation_id: number;
+      batch_id: number;
+      batch: string;
+      expiry_date: string;
+      quality_status: string;
+      location_id: number | null;
+      location: {id:number;code:string;name:string;section:string|null}|null;
+      carton_id: number | null;
+      carton_code: string | null;
+      carton_epc: string | null;
+      quantity: number;
+      required_quantity: number;
+      reserved_quantity: number;
+      picked_quantity: number;
+      remaining_quantity: number;
+      status: string;
+      permitted_actions: string[];
+      pick_events: {
+        id: number;
+        action: string;
+        quantity_delta: number;
+        reverses_event_id: number | null;
+        actor: string;
+        reason: string;
+        created_at: string;
+      }[];
+    }[];
   }[];
+}
+
+export interface SalesOrdersPage {
+  items: SalesOrder[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface SalesDocumentExtraction {
+  parser_version: string;
+  document_number: string;
+  document_date: string | null;
+  party_name: string;
+  warnings: string[];
+  lines: {
+    serial: number;
+    product_name: string;
+    product_code: string;
+    pack: string;
+    batch_constraint: string | null;
+    expiry: string;
+    quantity: number | null;
+    source_page: number;
+    source_text: string;
+    review_status: string;
+    product_candidates: {id: number; code: string; name: string; pack: string}[];
+    suggested_product_id: number | null;
+    match_status: "EXACT" | "AMBIGUOUS" | "UNRESOLVED";
+  }[];
+  source_pages: {page: number; text: string}[];
+}
+
+export interface SalesDocumentUpload {
+  intake_id: number;
+  status: string;
+  order_id: number | null;
+  duplicate: boolean;
+  extraction: SalesDocumentExtraction;
+}
+
+export interface SalesOrderEvent {
+  id: number;
+  action: string;
+  order_line_id: number | null;
+  reservation_id: number | null;
+  pick_event_id: number | null;
+  carton_id: number | null;
+  quantity_delta: number | null;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  actor: string | null;
+  source: string;
+  device_id: string | null;
+  reason: string;
+  operation_id: string;
+  created_at: string;
 }
 
 export interface GrnReceiving {
@@ -226,7 +345,9 @@ export interface GrnReceiving {
   status: string;
   expected_cartons: number;
   verified_cartons: number;
-  cartons: {id:number;carton_code:string;status:string;mixed:boolean;location_id:number|null;verified_by:string;verified_at:string;items:{grn_line_id:number;product:string;batch:string;quantity:number}[]}[];
+  carton_mode?: "LINE" | "MANUAL";
+  can_receive?: boolean;
+  cartons: ReceivingCarton[];
   lines: {
     id:number;
     line_number:number;
@@ -237,4 +358,41 @@ export interface GrnReceiving {
     verified_quantity:number|null;
     verified:boolean;
   }[];
+}
+
+export interface ReceivingHistoryEvent {
+  id: number;
+  carton_id: number | null;
+  action: string;
+  operator: string;
+  created_at: string;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+}
+
+export interface ReceivingCarton {
+  id: number;
+  carton_code: string;
+  status: string;
+  mixed: boolean;
+  location_id: number | null;
+  verified_by: string;
+  verified_at: string | null;
+  items: {grn_line_id:number;product:string;batch:string;quantity:number}[];
+  grn_line_id?: number | null;
+  product?: string;
+  product_code?: string;
+  batch?: string;
+  expiry_date?: string;
+  expected_quantity?: number;
+  actual_quantity?: number | null;
+  variance_quantity?: number;
+  verification_status?: "PENDING" | "MATCHED" | "SHORTAGE" | "EXCESS" | "MISSING";
+  physically_present?: boolean;
+  verified?: boolean;
+  printable?: boolean;
+  epc?: string;
+  qr_payload?: string;
+  storage_section?: string | null;
+  reason?: string;
 }

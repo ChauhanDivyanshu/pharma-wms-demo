@@ -6,7 +6,8 @@
   "main": "main.cjs",
   "scripts": {
     "dev": "electron .",
-    "build": "electron-builder --config electron-builder.yml --win nsis"
+    "build": "electron-builder --config electron-builder.yml --win nsis",
+    "test:printer": "node --test printer/tests/*.test.cjs"
   },
   "devDependencies": {
     "electron": "45.6.1",

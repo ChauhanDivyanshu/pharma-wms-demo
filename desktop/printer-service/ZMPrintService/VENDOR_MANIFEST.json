@@ -1,0 +1,33 @@
+{
+  "description": "Unmodified vendor runtime supplied by the user; legacy pipe-delimited WebSocket protocol on port 1808, not the newer JSON SDK.",
+  "files": [
+    {
+      "file": "ZMPrintService.exe",
+      "source_archive": "SITS-Frontend.zip",
+      "source_path": "SITS-Frontend/electron/printer-service/ZMPrintService/ZMPrintService.exe",
+      "sha256": "98ea99c37f538cbfedf17aa80aa2cb617acdfc2e9219a8af0c8bd10bd2957b58",
+      "size_bytes": 1376792
+    },
+    {
+      "file": "ZMPrintService.exe.config",
+      "source_archive": "SITS-Frontend.zip",
+      "source_path": "SITS-Frontend/electron/printer-service/ZMPrintService/ZMPrintService.exe.config",
+      "sha256": "f8ad17c37d444521b3905ccbd75ea6cb6e3d2763b16eb56b2e1aa4274173e614",
+      "size_bytes": 161
+    },
+    {
+      "file": "ZMPrintService.ini",
+      "source_archive": "SITS-Frontend.zip",
+      "source_path": "SITS-Frontend/electron/printer-service/ZMPrintService/ZMPrintService.ini",
+      "sha256": "c9654bf48acb8e6f6345d56fa240f79d34585ef93920f9bb906b1ce6dcc4c09b",
+      "size_bytes": 23
+    },
+    {
+      "file": "ZMPCL.dll",
+      "source_archive": "SITS-Frontend.zip",
+      "source_path": "SITS-Frontend/electron/printer-service/ZMPrintService/ZMPCL.dll",
+      "sha256": "924799e12e11e2dc9e77ad19c1f7e5667aea4e9b250d5c5026adc9d5db0b38ac",
+      "size_bytes": 209360
+    }
+  ]
+}

@@ -1,0 +1,422 @@
+import hashlib
+import json
+import secrets
+from pathlib import Path
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
+from app.database.session import get_db
+from app.models import (Batch, CartonStockBalance, Document, GrnCarton, GrnCartonItem, GrnLineItem,
+                        LedgerMovement, Product, PutawayTask, ReceivingAudit,
+                        ReceivingVariance)
+from app.models.entities import utcnow
+from app.services.ocr_service import extract_invoice, extract_text
+from app.services.storage_service import product_storage_letter, suggested_locations
+from app.services.receiving_service import (audit, carton_dict, lock_receiving,
+    new_expected_carton, reconcile_variance, verify_quantity)
+from app.schemas.receiving import (PostGrn, CartonVerificationInput, CartonQuantityInput,
+    GrnLineVerificationInput, GrnCartonCountUpdate)
+
+router = APIRouter()
+
+@router.post("/api/v1/documents/extract")
+async def extract_document(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    if not file.filename or Path(file.filename).suffix.lower() not in {".pdf", ".png", ".jpg", ".jpeg"}:
+        raise HTTPException(415, "Upload a PDF, PNG, or JPEG document")
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(413, "Document exceeds 20 MB limit")
+    try:
+        text = extract_text(data, file.filename)
+        if not text.strip():
+            raise HTTPException(422, "No readable text found. Verify the document and enter fields manually.")
+    except RuntimeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, f"Could not read document: {exc}") from exc
+    fields = extract_invoice(text)
+    document = db.scalar(select(Document).where(Document.invoice_number == fields["invoice_number"])) if fields["invoice_number"] else None
+    if document and document.status == "POSTED":
+        raise HTTPException(409, "This invoice has already been posted")
+    if document and document.status == "RECEIVING":
+        raise HTTPException(409, "This invoice is already in carton verification")
+    if document is None:
+        document = Document(document_type="PURCHASE_INVOICE")
+        db.add(document)
+    document.invoice_number = fields["invoice_number"]
+    document.invoice_date = fields["invoice_date"]
+    document.party_name = fields["party_name"]
+    document.total_paise = fields["grand_total_paise"]
+    document.expected_cartons = fields["expected_cartons"] or 0
+    document.original_filename = Path(file.filename).name
+    document.extracted_text = text
+    db.commit()
+    db.refresh(document)
+    fields["document_id"] = document.id
+    return fields
+
+
+
+def _summary(db: Session, document: Document) -> dict:
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document.id).order_by(GrnCarton.id)).all()
+    if document.carton_mode == "LINE":
+        verified = sum(c.quantity_verified_at is not None for c in cartons)
+    else:
+        verified = len(cartons)
+    return {"id": document.id, "grn_number": f"GRN-{document.id:05d}",
+            "invoice_number": document.invoice_number, "invoice_date": document.invoice_date,
+            "party_name": document.party_name, "total": document.total_paise / 100,
+            "status": document.status, "carton_mode": document.carton_mode,
+            "expected_cartons": document.expected_cartons, "verified_cartons": verified,
+            "pending_cartons": max(0, document.expected_cartons-verified),
+            "variance_count": db.scalar(select(func.count(ReceivingVariance.id)).where(
+                ReceivingVariance.document_id == document.id, ReceivingVariance.variance_quantity != 0)) or 0}
+
+
+@router.post("/api/v1/grn", status_code=201)
+def create_grn(payload: PostGrn, request: Request, db: Session = Depends(get_db)):
+    if any(not line.product_name.strip() for line in payload.lines):
+        raise HTTPException(422, "Product names cannot be blank")
+    if payload.carton_mode == "MANUAL" and payload.expected_cartons is None:
+        raise HTTPException(422, "Manual carton mapping needs the physical carton count")
+    canonical = payload.model_dump(mode="json", exclude={"document_id"})
+    # OCR cases do not determine count in the warehouse's default line-per-carton mode.
+    if payload.carton_mode == "LINE":
+        canonical["expected_cartons"] = len(payload.lines)
+    creation_key = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
+    existing = db.scalar(select(Document).where(Document.creation_key == creation_key))
+    if existing:
+        return {**_summary(db, existing), "replayed": True}
+    document = db.get(Document, payload.document_id) if payload.document_id else None
+    if document is None and payload.invoice_number:
+        document = db.scalar(select(Document).where(Document.invoice_number == payload.invoice_number.strip()))
+    if document and document.status in {"POSTED", "RECEIVING"}:
+        raise HTTPException(409, "This invoice already has a saved GRN; open it instead of recreating it")
+    if document is not None:
+        claimed = db.execute(update(Document).where(Document.id == document.id,
+            ~Document.status.in_(("POSTED", "RECEIVING"))).values(status=Document.status).execution_options(synchronize_session=False))
+        if claimed.rowcount != 1:
+            raise HTTPException(409, "This invoice was received concurrently; reload its GRN")
+        db.refresh(document)
+    else:
+        document = Document(document_type="GRN")
+        db.add(document)
+    document.invoice_identity = hashlib.sha256(json.dumps([
+        payload.party_name.strip().casefold(), payload.invoice_number.strip().casefold(), payload.invoice_date.strip(),
+    ], separators=(",", ":")).encode()).hexdigest()
+    document.invoice_number = payload.invoice_number.strip()
+    document.invoice_date = payload.invoice_date
+    document.party_name = payload.party_name
+    document.total_paise = payload.total_paise
+    document.expected_cartons = len(payload.lines) if payload.carton_mode == "LINE" else payload.expected_cartons
+    document.carton_mode = payload.carton_mode
+    document.creation_key = creation_key
+    document.status = "RECEIVING"
+    try:
+        db.flush()
+        for index, value in enumerate(payload.lines, 1):
+            product = db.scalar(select(Product).where(Product.name == value.product_name.strip()))
+            if product is None:
+                product = Product(code=f"GRN-{document.id}-{index}", name=value.product_name.strip(),
+                                  hsn=value.hsn, pack=value.pack, manufacturer=value.manufacturer,
+                                  mrp_paise=value.mrp_paise)
+                db.add(product)
+                db.flush()
+            if value.manufacturing_date and value.manufacturing_date >= value.expiry_date:
+                raise HTTPException(422, "Manufacturing date must be earlier than expiry date")
+            batch_number = value.batch.strip() or f"UNB-{document.id}-{product.id}"
+            batch = db.scalar(select(Batch).where(Batch.product_id == product.id, Batch.batch_number == batch_number))
+            if batch is None:
+                batch = Batch(product_id=product.id, batch_number=batch_number,
+                              expiry_date=value.expiry_date, manufacturing_date=value.manufacturing_date,
+                              quantity=0, quality_status="QUARANTINED", location="")
+                db.add(batch)
+                db.flush()
+            elif batch.expiry_date != value.expiry_date:
+                raise HTTPException(409, f"Expiry date conflicts with existing batch {batch_number}")
+            elif value.manufacturing_date and batch.manufacturing_date and batch.manufacturing_date != value.manufacturing_date:
+                raise HTTPException(409, f"Manufacturing date conflicts with existing batch {batch_number}")
+            elif value.manufacturing_date and not batch.manufacturing_date:
+                batch.manufacturing_date = value.manufacturing_date
+            line = GrnLineItem(document_id=document.id, line_number=index, product_id=product.id,
+                               batch_id=batch.id, expected_quantity=value.quantity)
+            db.add(line)
+            db.flush()
+            if document.carton_mode == "LINE":
+                new_expected_carton(db, document, line)
+        audit(db, document.id, None, "grn.create", request.state.user.username, {},
+              {"carton_mode": document.carton_mode, "expected_cartons": document.expected_cartons})
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # A parallel retry may have committed the same deterministic creation key.
+        existing = db.scalar(select(Document).where(Document.creation_key == creation_key))
+        if existing:
+            return {**_summary(db, existing), "replayed": True}
+        raise HTTPException(409, "The receipt conflicts with another saved product, batch or invoice. Reload and review.")
+    except Exception:
+        db.rollback()
+        raise
+    return _summary(db, document)
+
+
+@router.get("/api/v1/grn")
+def list_grn(db: Session = Depends(get_db)):
+    return [_summary(db, doc) for doc in db.scalars(select(Document).where(
+        Document.status.in_(("RECEIVING", "POSTED"))).order_by(Document.id.desc())).all()]
+
+
+@router.get("/api/v1/grn/{document_id}")
+def get_grn_receiving(document_id: int, db: Session = Depends(get_db)):
+    document = db.get(Document, document_id)
+    if not document:
+        raise HTTPException(404, "GRN not found")
+    lines = []
+    for item in db.scalars(select(GrnLineItem).where(GrnLineItem.document_id == document.id).order_by(GrnLineItem.line_number)).all():
+        product, batch = db.get(Product, item.product_id), db.get(Batch, item.batch_id)
+        lines.append({"id": item.id, "line_number": item.line_number, "product": product.name,
+            "product_code": product.code, "batch": batch.batch_number, "expiry_date": batch.expiry_date.isoformat(),
+            "expected_quantity": item.expected_quantity, "verified_quantity": item.verified_quantity,
+            "verified": item.verified_quantity is not None, "matched": item.verified_quantity == item.expected_quantity,
+            "storage_section": product_storage_letter(product), "unit": product.unit})
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document.id).order_by(GrnCarton.id)).all()
+    result = {**_summary(db, document), "lines": lines, "cartons": [carton_dict(db, carton) for carton in cartons]}
+    result["can_receive"] = document.status == "RECEIVING" and bool(lines) and len(cartons) == document.expected_cartons and all(l["verified"] for l in lines) and (document.carton_mode != "LINE" or all(c.quantity_verified_at is not None for c in cartons))
+    return result
+
+
+@router.get("/api/v1/grn/{document_id}/history")
+def get_grn_history(document_id: int, db: Session = Depends(get_db)):
+    if db.get(Document, document_id) is None:
+        raise HTTPException(404, "GRN not found")
+    events = db.scalars(select(ReceivingAudit).where(
+        ReceivingAudit.document_id == document_id,
+    ).order_by(ReceivingAudit.id.desc()).limit(200)).all()
+    return [{
+        "id": event.id,
+        "carton_id": event.carton_id,
+        "action": event.action,
+        "operator": event.operator,
+        "created_at": event.created_at.isoformat(),
+        "before": json.loads(event.before_json),
+        "after": json.loads(event.after_json),
+    } for event in events]
+
+
+@router.post("/api/v1/grn/{document_id}/repair-cartons")
+def repair_cartons(document_id: int, request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    lines = db.scalars(select(GrnLineItem).where(GrnLineItem.document_id == document.id).order_by(GrnLineItem.line_number)).all()
+    if not lines:
+        raise HTTPException(409, "This GRN has no lines to map")
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document.id).order_by(GrnCarton.id)).all()
+    if document.carton_mode == "LINE":
+        return get_grn_receiving(document.id, db)
+    if db.scalar(select(GrnCartonItem.id).join(GrnCarton).where(GrnCarton.document_id == document.id).limit(1)):
+        raise HTTPException(409, "Carton contents are already assigned. Keep manual mapping to preserve that work.")
+    if cartons:
+        raise HTTPException(409, "Scanned cartons already exist. Their line mapping is ambiguous; keep manual mapping.")
+    verified_lines = [line for line in lines if line.verified_quantity is not None]
+    before = {"expected_cartons": document.expected_cartons, "carton_mode": document.carton_mode,
+              "verified_lines": len(verified_lines)}
+    document.carton_mode = "LINE"
+    document.expected_cartons = len(lines)
+    for line in lines:
+        carton = new_expected_carton(db, document, line)
+        db.flush()
+        if line.verified_quantity is None:
+            continue
+        verified_at = line.verified_at or utcnow()
+        carton.actual_quantity = line.verified_quantity
+        carton.physically_present = True
+        carton.verification_status = (
+            "MATCHED" if line.verified_quantity == line.expected_quantity
+            else "SHORTAGE" if line.verified_quantity < line.expected_quantity
+            else "EXCESS"
+        )
+        carton.quantity_verified_at = verified_at
+        carton.verification_reason = ""
+        carton.status = "VERIFIED"
+        carton.verified_by = line.verified_by or request.state.user.username
+        carton.verified_at = verified_at
+        variance = db.scalar(select(ReceivingVariance).where(
+            ReceivingVariance.identity_key == f"line:{line.id}",
+        ))
+        if variance:
+            variance.identity_key = f"carton:{carton.id}:line:{line.id}"
+            variance.carton_id = carton.id
+            carton.verification_reason = variance.reason
+        elif line.verified_quantity != line.expected_quantity:
+            carton.verification_reason = "Preserved verified line quantity during carton mapping."
+            reconcile_variance(db, line, carton, line.verified_quantity,
+                               carton.verification_reason,
+                               line.verified_by or request.state.user.username)
+        if line.verified_quantity > 0:
+            db.add(GrnCartonItem(carton_id=carton.id, grn_line_id=line.id,
+                                 quantity=line.verified_quantity))
+        audit(db, document.id, carton.id, "grn.line_verification_mapped",
+              line.verified_by or request.state.user.username,
+              {"line_id": line.id, "quantity": line.verified_quantity},
+              {"carton_id": carton.id, "quantity": line.verified_quantity,
+               "source": "preserved line verification"})
+    audit(db, document.id, None, "grn.repair_cartons", request.state.user.username, before,
+          {"expected_cartons": len(lines), "carton_mode": "LINE",
+           "preserved_verified_lines": len(verified_lines)})
+    db.commit()
+    return get_grn_receiving(document.id, db)
+
+
+@router.post("/api/v1/grn/{document_id}/cartons/{carton_id}/verify")
+def verify_carton_quantity(document_id: int, carton_id: int, payload: CartonQuantityInput,
+                          request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    carton = db.scalar(select(GrnCarton).where(GrnCarton.id == carton_id, GrnCarton.document_id == document_id))
+    if not carton:
+        raise HTTPException(404, "Carton does not belong to this GRN")
+    result = verify_quantity(db, document, carton, payload.actual_quantity, payload.physically_present,
+                            payload.acknowledge_variance, payload.reason, request.state.user.username)
+    db.commit()
+    return result
+
+
+@router.patch("/api/v1/grn/{document_id}/carton-count")
+def update_grn_carton_count(document_id: int, payload: GrnCartonCountUpdate, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    if document.carton_mode == "LINE":
+        raise HTTPException(409, "Line-per-carton receipts have one expected carton per invoice line. Use manual mapping for split/mixed deliveries.")
+    count = db.scalar(select(func.count(GrnCarton.id)).where(GrnCarton.document_id == document.id)) or 0
+    if payload.expected_cartons < count:
+        raise HTTPException(409, f"Carton count cannot be lower than the {count} cartons already scanned")
+    document.expected_cartons = payload.expected_cartons
+    db.commit()
+    return _summary(db, document)
+
+
+@router.post("/api/v1/grn/{document_id}/cartons/verify", status_code=201)
+def verify_grn_carton(document_id: int, payload: CartonVerificationInput, request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    if document.carton_mode == "LINE":
+        raise HTTPException(409, "Expected cartons already exist. Select a carton and verify its actual quantity.")
+    code = payload.carton_code.strip()
+    if not code:
+        raise HTTPException(422, "Carton code cannot be blank")
+    if db.scalar(select(GrnCarton.id).where(GrnCarton.document_id == document_id, GrnCarton.carton_code == code)):
+        raise HTTPException(409, "This carton has already been scanned")
+    count = db.scalar(select(func.count(GrnCarton.id)).where(GrnCarton.document_id == document_id)) or 0
+    if count >= document.expected_cartons:
+        raise HTTPException(409, "Expected carton count has already been scanned")
+    carton = GrnCarton(document_id=document_id, carton_code=code, status="IN_PROGRESS",
+                       physically_present=True, epc=secrets.token_hex(12).upper(), verified_by=request.state.user.username)
+    db.add(carton)
+    db.commit()
+    return {**carton_dict(db, carton), "verified_cartons": count+1, "expected_cartons": document.expected_cartons}
+
+
+@router.post("/api/v1/grn/{document_id}/lines/{line_id}/verify")
+def verify_grn_line(document_id: int, line_id: int, payload: GrnLineVerificationInput, request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    line = db.scalar(select(GrnLineItem).where(GrnLineItem.id == line_id, GrnLineItem.document_id == document_id))
+    if not line:
+        raise HTTPException(404, "GRN line not found")
+    if document.carton_mode == "LINE":
+        carton = db.scalar(select(GrnCarton).where(GrnCarton.grn_line_id == line.id, GrnCarton.document_id == document_id))
+        result = verify_quantity(db, document, carton, payload.verified_quantity, True,
+                                 payload.acknowledge_variance, payload.reason, request.state.user.username)
+        db.commit()
+        return {"id": line.id, "expected_quantity": line.expected_quantity,
+                "verified_quantity": payload.verified_quantity, "verified": True, "carton": result}
+    if payload.verified_quantity != line.expected_quantity and (not payload.acknowledge_variance or len(payload.reason.strip()) < 3):
+        raise HTTPException(422, "Acknowledge the quantity variance and enter a reason")
+    before = {"quantity": line.verified_quantity}
+    line.verified_quantity = payload.verified_quantity
+    line.verified_by = request.state.user.username
+    line.verified_at = utcnow()
+    reconcile_variance(db, line, None, payload.verified_quantity, payload.reason.strip(), request.state.user.username)
+    audit(db, document_id, None, "line.verify", request.state.user.username, before,
+          {"line_id": line.id, "quantity": line.verified_quantity, "reason": payload.reason})
+    db.commit()
+    return {"id": line.id, "expected_quantity": line.expected_quantity,
+            "verified_quantity": line.verified_quantity, "verified": True}
+
+
+@router.post("/api/v1/grn/{document_id}/receive")
+def receive_verified_grn(document_id: int, request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    lines = db.scalars(select(GrnLineItem).where(GrnLineItem.document_id == document_id)).all()
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document_id).order_by(GrnCarton.id)).all()
+    if not lines or len(cartons) != document.expected_cartons:
+        raise HTTPException(409, "Account for all expected cartons before posting")
+    if any(line.verified_quantity is None for line in lines):
+        raise HTTPException(409, "Verify actual quantities for all invoice lines")
+    if document.carton_mode == "LINE" and any(c.quantity_verified_at is None for c in cartons):
+        raise HTTPException(409, "Verify each carton, including explicitly missing cartons")
+    items = db.scalars(select(GrnCartonItem).join(GrnCarton).where(GrnCarton.document_id == document_id)).all()
+    by_line = {}
+    for item in items:
+        by_line[item.grn_line_id] = by_line.get(item.grn_line_id, 0)+item.quantity
+    if any(by_line.get(line.id, 0) != line.verified_quantity for line in lines):
+        raise HTTPException(409, "Carton content totals must equal the actual verified line quantities")
+    if document.carton_mode == "MANUAL" and any(not any(i.carton_id == c.id for i in items) for c in cartons):
+        raise HTTPException(409, "Assign verified contents to every scanned carton first")
+    operator = request.state.user.username
+    try:
+        for line in lines:
+            if line.verified_quantity:
+                changes = {"quantity": Batch.quantity + line.verified_quantity}
+                if line.verified_quantity > line.expected_quantity:
+                    # Batch-level quality model cannot isolate excess units; hold
+                    # the complete batch until an authorized quality decision.
+                    changes["quality_status"] = "QUARANTINED"
+                db.execute(update(Batch).where(Batch.id == line.batch_id).values(**changes))
+        # Each carton-content creates one receipt ledger and one pending putaway.
+        for item in items:
+            if item.quantity <= 0:
+                continue
+            line = db.get(GrnLineItem, item.grn_line_id)
+            product = db.get(Product, line.product_id)
+            carton = db.get(GrnCarton, item.carton_id)
+            carton_balance = db.scalar(select(CartonStockBalance).where(
+                CartonStockBalance.carton_id == carton.id,
+                CartonStockBalance.batch_id == line.batch_id,
+            ))
+            if carton_balance is None:
+                db.add(CartonStockBalance(
+                    carton_id=carton.id,
+                    batch_id=line.batch_id,
+                    location_id=None,
+                    quantity=item.quantity,
+                ))
+                db.flush()
+            else:
+                if carton_balance.location_id is not None:
+                    raise HTTPException(409, "Received carton stock already has a storage location")
+                carton_balance.quantity += item.quantity
+            recommendation = suggested_locations(db, product.name, product.storage_section)
+            db.add(PutawayTask(document_id=document_id, grn_line_id=line.id, batch_id=line.batch_id,
+                               carton_id=carton.id, quantity=item.quantity, suggested_section=product_storage_letter(product),
+                               suggested_location_id=(recommendation["suggested_location"] or {}).get("id")))
+            db.add(LedgerMovement(transaction_id=f"GRN-{document_id}-CTN-{carton.id}-LINE-{line.id}",
+                product_id=line.product_id, batch_id=line.batch_id, quantity=item.quantity,
+                movement_type="GRN_RECEIPT", reference=f"GRN-{document_id:05d}/{carton.carton_code}",
+                reason=f"Actual receipt; operator {operator}; invoice {document.invoice_number}"[:240]))
+        for carton in cartons:
+            if carton.physically_present is not False:
+                carton.status = "RECEIVED"
+            if document.carton_mode == "MANUAL":
+                carton.quantity_verified_at = utcnow()
+                carton.actual_quantity = sum(i.quantity for i in items if i.carton_id == carton.id)
+                carton.verification_status = "VERIFIED"
+                carton.physically_present = True
+        document.status = "POSTED"
+        audit(db, document_id, None, "grn.receive", operator, {"status": "RECEIVING"},
+              {"status": "POSTED", "actual_quantity": sum(l.verified_quantity for l in lines)})
+        db.commit()
+    except (IntegrityError, OperationalError):
+        db.rollback()
+        raise HTTPException(409, "Receipt was already posted or is being updated. Reload before retrying.")
+    except Exception:
+        db.rollback()
+        raise
+    return {**_summary(db, document), "posted_lines": len(lines),
+            "received_quantity": sum(l.verified_quantity for l in lines)}
