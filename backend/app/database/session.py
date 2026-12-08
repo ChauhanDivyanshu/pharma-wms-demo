@@ -1,5 +1,7 @@
+import atexit
 import os
 from pathlib import Path
+import sys
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, event
@@ -26,6 +28,64 @@ if DATABASE_URL.startswith("sqlite"):
         cursor.close()
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+_database_lock_handle = None
+
+
+def acquire_database_lock() -> Path | None:
+    global _database_lock_handle
+    if engine.dialect.name != "sqlite":
+        return None
+    raw_path = engine.url.database
+    if not raw_path or raw_path == ":memory:" or raw_path.startswith("file::memory:"):
+        return None
+    database_path = Path(raw_path).expanduser().resolve()
+    lock_path = database_path.with_name(database_path.name + ".wms.lock")
+    if lock_path.is_symlink():
+        raise RuntimeError("The WMS database lock path cannot be a symbolic link.")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    handle.seek(0)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError(
+            "Another WMS process is using this SQLite database. Stop it before starting this process."
+        ) from exc
+    _database_lock_handle = handle
+    atexit.register(release_database_lock)
+    return lock_path
+
+
+def release_database_lock() -> None:
+    global _database_lock_handle
+    handle = _database_lock_handle
+    _database_lock_handle = None
+    if handle is None:
+        return
+    try:
+        handle.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
 
 
 class Base(DeclarativeBase):

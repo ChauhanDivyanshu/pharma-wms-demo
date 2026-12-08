@@ -7,6 +7,7 @@ import { api } from "../../services/api";
 
 import type { ConnectionState } from "../../types/navigation";
 import type { DemoAccountsResponse } from "../../types/navigation";
+import type { AuthUser } from "../../types/navigation";
 import { errorMessage } from "../../utils/errorMessage";
 
 export function Login({
@@ -14,7 +15,7 @@ export function Login({
   connectionState,
   connectionMessage,
 }: {
-  onLogin:(user:{username:string})=>void;
+  onLogin:(user:AuthUser)=>void;
   connectionState:ConnectionState;
   connectionMessage:string;
 }) {
@@ -30,7 +31,7 @@ export function Login({
     refetchOnWindowFocus:false,
   });
   const login=useMutation({mutationFn:async()=> (await api.post<{
-    access_token:string;refresh_token:string;user:{username:string};
+    access_token:string;refresh_token:string;user:AuthUser;
   }>("/auth/login",{username,password})).data,onSuccess:data=>{
     sessionStorage.setItem("wms_access_token",data.access_token);
     sessionStorage.setItem("wms_refresh_token",data.refresh_token);

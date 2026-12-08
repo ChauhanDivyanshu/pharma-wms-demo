@@ -85,3 +85,11 @@
 .outbound-pagination>div{display:flex;gap:6px}
 @media(max-width:1050px){.outbound-review-row{grid-template-columns:26px repeat(2,minmax(140px,1fr));}.outbound-review-row label:nth-child(n+4){grid-column:auto}.outbound-order-row{grid-template-columns:1fr}.outbound-list-actions{justify-content:flex-start}}
 @media(max-width:700px){.outbound-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.outbound-form-grid{grid-template-columns:1fr}.outbound-wide{grid-column:auto}.outbound-draft-row{grid-template-columns:1fr 1fr}.outbound-remove{justify-self:end}.outbound-order-head{flex-direction:column}.outbound-order-actions{justify-content:flex-start}.outbound-line{align-items:flex-start;flex-direction:column}.outbound-line-counts{flex-wrap:wrap}.outbound-register-filters{align-items:stretch;flex-direction:column}.outbound-register-filters label,.outbound-register-filters .outbound-search{max-width:none;min-width:0}.outbound-order-open{grid-template-columns:1fr;gap:7px}.outbound-review-row{grid-template-columns:26px 1fr}.outbound-review-row label{grid-column:2}.outbound-review-row>button{grid-column:2;justify-self:end}.outbound-form-footer{align-items:stretch;flex-direction:column}.outbound-form-footer .button{width:100%}.outbound-reserve{align-items:flex-start;flex-direction:column}.outbound-event{grid-template-columns:1fr auto}}
+.outbound-selected-files{margin:8px 0 0;color:#52666a;font-size:10px}
+.outbound-source-downloads{display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.outbound-review-table-wrap{overflow:auto;margin-top:12px}
+.outbound-review-table{min-width:1120px}
+.outbound-review-table td{white-space:normal}
+.outbound-review-table input,.outbound-review-table select{width:100%;min-width:82px;height:32px;border:1px solid #d7e0e2;border-radius:5px;padding:0 7px;background:#fff;color:#263638;font:11px "Instrument Sans"}
+.outbound-pick-guidance{margin:8px 0;color:#718083;font-size:10px;line-height:1.5}
+@media(max-width:700px){.outbound-review-head{align-items:flex-start;flex-direction:column}.outbound-source-downloads{justify-content:flex-start}}

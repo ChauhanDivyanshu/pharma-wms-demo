@@ -60,12 +60,19 @@ function printEventPath(id: string): string {
   return match[1] === "carton" ? `/storage/cartons/${match[2]}/print-events` : `/rfid/tags/${match[2]}/print-events`;
 }
 
-export async function recordLabelPrintSubmission(request: {requestId: string; jobs: PrintLabelJob[]}): Promise<void> {
+export async function recordLabelPrintSubmission(request: {
+  requestId: string;
+  jobs: PrintLabelJob[];
+  rfidEncodingRequested: boolean;
+  reprintRequested: boolean;
+}): Promise<void> {
   for (const job of request.jobs) {
     await api.post(printEventPath(job.id), {
       job_id: `${request.requestId}:${job.id}`,
       status: "SUBMITTED",
       expected_version: job.labelVersion,
+      rfid_encoding_requested: request.rfidEncodingRequested,
+      reprint_requested: request.reprintRequested,
       detail: "Operator authorized a roll-printer attempt. Device completion is not yet known.",
     });
   }

@@ -35,10 +35,25 @@ def verify_password(password: str, hashed: str) -> bool:
     return password_hash.verify(password, hashed)
 
 
-def create_access_token(user_id: int, role: str) -> tuple[str, datetime]:
+def create_access_token(
+    user_id: int,
+    role: str,
+    session_id: str | None = None,
+    authorization_version: int = 1,
+) -> tuple[str, datetime]:
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES)
+    issued_at = datetime.now(timezone.utc)
+    claims = {
+        "sub": str(user_id),
+        "role": role,
+        "exp": expires_at,
+        "iat": issued_at,
+        "av": authorization_version,
+    }
+    if session_id:
+        claims["sid"] = session_id
     token = jwt.encode(
-        {"sub": str(user_id), "role": role, "exp": expires_at, "iat": datetime.now(timezone.utc)},
+        claims,
         JWT_SECRET,
         algorithm=JWT_ALGORITHM,
     )

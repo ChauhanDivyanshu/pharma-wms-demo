@@ -5,10 +5,21 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.core.demo_accounts import configured_demo_password, demo_mode_enabled
 from app.core.security import hash_password
-from app.models import Batch, Customer, LedgerMovement, InventoryLocationBalance, LocationMovement, Product, Role, Supplier, User, Warehouse, WarehouseLocation
+from app.core.rbac import bootstrap_rbac
+from app.models import Batch, Customer, LedgerMovement, InventoryLocationBalance, LocationMovement, Product, RbacMigration, Role, Supplier, User, Warehouse, WarehouseLocation
 from app.services.ocr_service import KNOWN_PRODUCTS
 
 def seed_demo(db: Session):
+    if os.getenv("WMS_FORCE_DEMO_SEED_AFTER_RESET", "").strip().lower() not in {"1", "true", "yes"}:
+        reset_marker = db.scalar(select(RbacMigration).order_by(RbacMigration.applied_at.desc()).limit(1))
+        if reset_marker:
+            try:
+                report = json.loads(reset_marker.report_json or "{}")
+            except json.JSONDecodeError:
+                report = {}
+            if report.get("last_reset", {}).get("demo_seed_disabled"):
+                return
+
     if not db.scalar(select(func.count(Product.id))):
         warehouse = Warehouse(code="WH01", name="Sonipat Central Warehouse", address="Dhatri Industrial Estate, Sonipat")
         db.add(warehouse)
@@ -198,4 +209,5 @@ def seed_demo(db: Session):
             display_name="Demo Administrator",
             role_id=roles["Super Admin"].id,
         ))
+    bootstrap_rbac(db)
     db.commit()

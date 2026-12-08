@@ -59,8 +59,8 @@ class CartonMove(BaseModel):
 
 
 def _can_override(request: Request) -> bool:
-    permissions = set(json.loads(request.state.role.permissions))
-    return "*" in permissions or "master:write" in permissions or "users:manage" in permissions
+    permissions = request.state.permissions
+    return "master.update" in permissions or "system.configure" in permissions
 
 
 def _eligible_location(db: Session, location_id: int) -> WarehouseLocation:
