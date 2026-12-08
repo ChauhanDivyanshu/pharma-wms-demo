@@ -7,11 +7,21 @@ directories:
 files:
   - main.cjs
   - preload.cjs
+  - printer/**/*.cjs
   - package.json
   - assets/app.ico
 extraResources:
   - from: ../frontend/dist
     to: frontend
+  - from: printer-service/ZMPrintService
+    to: printer-service/ZMPrintService
+    filter:
+      - ZMPrintService.exe
+      - ZMPrintService.exe.config
+      - ZMPrintService.ini
+      - ZMPCL.dll
+      - VENDOR_MANIFEST.json
+      - README.md
 win:
   signAndEditExecutable: false
   target:

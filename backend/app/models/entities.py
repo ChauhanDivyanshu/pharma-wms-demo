@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.session import Base
@@ -150,6 +150,9 @@ class Document(Base):
     party_name: Mapped[str] = mapped_column(String(180), default="")
     total_paise: Mapped[int] = mapped_column(Integer, default=0)
     expected_cartons: Mapped[int] = mapped_column(Integer, default=0)
+    carton_mode: Mapped[str] = mapped_column(String(16), default="LINE")
+    creation_key: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    invoice_identity: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     status: Mapped[str] = mapped_column(String(24), default="REVIEW")
     original_filename: Mapped[str] = mapped_column(String(240), default="")
     extracted_text: Mapped[str] = mapped_column(Text, default="")
@@ -176,6 +179,14 @@ class GrnCarton(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
     carton_code: Mapped[str] = mapped_column(String(80))
+    grn_line_id: Mapped[int | None] = mapped_column(ForeignKey("grn_line_items.id"), nullable=True, index=True)
+    expected_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    actual_quantity: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    physically_present: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    verification_status: Mapped[str] = mapped_column(String(24), default="PENDING")
+    quantity_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verification_reason: Mapped[str] = mapped_column(String(500), default="")
+    epc: Mapped[str | None] = mapped_column(String(24), nullable=True, unique=True)
     location_id: Mapped[int | None] = mapped_column(ForeignKey("warehouse_locations.id"), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(24), default="PENDING")
     mixed: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -274,9 +285,22 @@ class SalesOrder(Base):
     __tablename__ = "sales_orders"
     id: Mapped[int] = mapped_column(primary_key=True)
     order_number: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    document_number: Mapped[str] = mapped_column(String(60), default="", index=True)
     customer_name: Mapped[str] = mapped_column(String(180))
+    customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"), nullable=True, index=True)
+    customer_address_snapshot: Mapped[str] = mapped_column(String(300), default="")
+    document_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    warehouse_id: Mapped[int | None] = mapped_column(ForeignKey("warehouses.id"), nullable=True, index=True)
     allocation_strategy: Mapped[str] = mapped_column(String(8), default="FEFO")
-    status: Mapped[str] = mapped_column(String(24), default="OPEN")
+    status: Mapped[str] = mapped_column(String(24), default="DRAFT")
+    source_type: Mapped[str] = mapped_column(String(16), default="LEGACY")
+    source_document_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reference: Mapped[str] = mapped_column(String(120), default="")
+    remarks: Mapped[str] = mapped_column(Text, default="")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -286,6 +310,11 @@ class SalesOrderLine(Base):
     order_id: Mapped[int] = mapped_column(ForeignKey("sales_orders.id"), index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     quantity: Mapped[int] = mapped_column(Integer)
+    line_number: Mapped[int] = mapped_column(Integer, default=1)
+    product_code_snapshot: Mapped[str] = mapped_column(String(40), default="")
+    product_name_snapshot: Mapped[str] = mapped_column(String(180), default="")
+    pack_snapshot: Mapped[str] = mapped_column(String(60), default="")
+    batch_constraint: Mapped[str | None] = mapped_column(String(60), nullable=True)
 
 
 class StockReservation(Base):
@@ -294,6 +323,7 @@ class StockReservation(Base):
     order_line_id: Mapped[int] = mapped_column(ForeignKey("sales_order_lines.id"), index=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), index=True)
     location_id: Mapped[int | None] = mapped_column(ForeignKey("warehouse_locations.id"), nullable=True, index=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True, index=True)
     quantity: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(24), default="RESERVED")
 
@@ -304,4 +334,141 @@ class DispatchRecord(Base):
     order_id: Mapped[int] = mapped_column(ForeignKey("sales_orders.id"), unique=True, index=True)
     dispatch_number: Mapped[str] = mapped_column(String(80), unique=True)
     status: Mapped[str] = mapped_column(String(24), default="DISPATCHED")
+    dispatched_by: Mapped[str] = mapped_column(String(80), default="")
+    client_operation_id: Mapped[str | None] = mapped_column(String(120), nullable=True, unique=True)
+    payload_hash: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CartonStockBalance(Base):
+    __tablename__ = "carton_stock_balances"
+    __table_args__ = (
+        UniqueConstraint("carton_id", "batch_id", name="uq_carton_stock_batch"),
+        CheckConstraint("quantity >= 0", name="ck_carton_stock_nonnegative"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    carton_id: Mapped[int] = mapped_column(ForeignKey("grn_cartons.id"), index=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), index=True)
+    location_id: Mapped[int | None] = mapped_column(ForeignKey("warehouse_locations.id"), nullable=True, index=True)
+    quantity: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SalesPickEvent(Base):
+    __tablename__ = "sales_pick_events"
+    __table_args__ = (
+        UniqueConstraint("client_event_id", name="uq_sales_pick_client_event"),
+        CheckConstraint("quantity_delta != 0", name="ck_sales_pick_nonzero"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("sales_orders.id"), index=True)
+    reservation_id: Mapped[int] = mapped_column(ForeignKey("stock_reservations.id"), index=True)
+    quantity_delta: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(16))
+    reverses_event_id: Mapped[int | None] = mapped_column(ForeignKey("sales_pick_events.id"), nullable=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True)
+    client_event_id: Mapped[str] = mapped_column(String(120))
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    source: Mapped[str] = mapped_column(String(16), default="WEB")
+    device_id: Mapped[str] = mapped_column(String(80), default="")
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    actor_name: Mapped[str] = mapped_column(String(80), default="")
+    reason: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SalesOrderEvent(Base):
+    __tablename__ = "sales_order_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("sales_orders.id"), index=True)
+    action: Mapped[str] = mapped_column(String(80), index=True)
+    order_line_id: Mapped[int | None] = mapped_column(ForeignKey("sales_order_lines.id"), nullable=True)
+    reservation_id: Mapped[int | None] = mapped_column(ForeignKey("stock_reservations.id"), nullable=True)
+    pick_event_id: Mapped[int | None] = mapped_column(ForeignKey("sales_pick_events.id"), nullable=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True)
+    quantity_delta: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    before_json: Mapped[str] = mapped_column(Text, default="{}")
+    after_json: Mapped[str] = mapped_column(Text, default="{}")
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    actor_name: Mapped[str] = mapped_column(String(80), default="")
+    source: Mapped[str] = mapped_column(String(16), default="WEB")
+    device_id: Mapped[str] = mapped_column(String(80), default="")
+    reason: Mapped[str] = mapped_column(String(500), default="")
+    operation_id: Mapped[str] = mapped_column(String(120), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SalesIdempotencyRecord(Base):
+    __tablename__ = "sales_idempotency_records"
+    __table_args__ = (UniqueConstraint("client_operation_id", name="uq_sales_operation_key"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("sales_orders.id"), index=True)
+    action: Mapped[str] = mapped_column(String(24))
+    client_operation_id: Mapped[str] = mapped_column(String(120))
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    response_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SalesDocumentIntake(Base):
+    __tablename__ = "sales_document_intakes"
+    __table_args__ = (UniqueConstraint("content_hash", name="uq_sales_intake_content_hash"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    original_filename: Mapped[str] = mapped_column(String(240))
+    storage_name: Mapped[str] = mapped_column(String(120), unique=True)
+    content_hash: Mapped[str] = mapped_column(String(64), index=True)
+    mime_type: Mapped[str] = mapped_column(String(80))
+    byte_size: Mapped[int] = mapped_column(Integer)
+    parser_version: Mapped[str] = mapped_column(String(40), default="")
+    status: Mapped[str] = mapped_column(String(24), default="UPLOADED")
+    extracted_json: Mapped[str] = mapped_column(Text, default="{}")
+    review_json: Mapped[str] = mapped_column(Text, default="{}")
+    uploaded_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("sales_orders.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ReceivingVariance(Base):
+    __tablename__ = "receiving_variances"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    identity_key: Mapped[str] = mapped_column(String(80), unique=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
+    grn_line_id: Mapped[int] = mapped_column(ForeignKey("grn_line_items.id"), index=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True, index=True)
+    expected_quantity: Mapped[int] = mapped_column(Integer)
+    actual_quantity: Mapped[int] = mapped_column(Integer)
+    variance_quantity: Mapped[int] = mapped_column(Integer)
+    variance_type: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(500), default="")
+    status: Mapped[str] = mapped_column(String(24), default="OPEN", index=True)
+    verified_by: Mapped[str] = mapped_column(String(80))
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_by: Mapped[str] = mapped_column(String(80), default="")
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolution_remarks: Mapped[str] = mapped_column(String(500), default="")
+
+
+class ReceivingAudit(Base):
+    __tablename__ = "receiving_audit"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id"), index=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True, index=True)
+    action: Mapped[str] = mapped_column(String(80))
+    before_json: Mapped[str] = mapped_column(Text, default="{}")
+    after_json: Mapped[str] = mapped_column(Text, default="{}")
+    operator: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LabelPrintEvent(Base):
+    __tablename__ = "label_print_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(100), unique=True)
+    carton_id: Mapped[int | None] = mapped_column(ForeignKey("grn_cartons.id"), nullable=True, index=True)
+    rfid_tag_id: Mapped[int | None] = mapped_column(ForeignKey("rfid_tags.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(24))
+    detail: Mapped[str] = mapped_column(String(1000), default="")
+    operator: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

@@ -1,3 +1,5 @@
+import json
+import asyncio
 import pytest
 from datetime import date, timedelta
 from fastapi.testclient import TestClient
@@ -9,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.database.session import Base, get_db
 from app.core.security import hash_password
 from app.main import app, seed_demo
-from app.models import Role, User
+from app.models import Batch, Document, GrnLineItem, ReceivingAudit, Role, User
 from app.services.ocr_service import extract_invoice
 
 TEST_ADMIN_PASSWORD = "TestOnly-Admin-Password-2026"
@@ -62,6 +64,25 @@ def client(monkeypatch):
     Base.metadata.drop_all(test_engine)
     test_engine.dispose()
 
+
+
+def _complete_line_grn(client, document_id, release=False):
+    """Receiving is now explicit; sales fixtures additionally make an authorized quality release."""
+    receipt = client.get(f"/api/v1/grn/{document_id}").json()
+    if receipt["status"] == "RECEIVING":
+        for carton in receipt["cartons"]:
+            response = client.post(f"/api/v1/grn/{document_id}/cartons/{carton['id']}/verify", json={
+                "actual_quantity": carton["expected_quantity"],
+            })
+            assert response.status_code == 200, response.text
+        received = client.post(f"/api/v1/grn/{document_id}/receive")
+        assert received.status_code == 200, received.text
+    if release:
+        batches = client.get("/api/v1/batches").json()
+        for line in receipt["lines"]:
+            batch = next(b for b in batches if b["batch_number"] == line["batch"])
+            released = client.patch(f"/api/v1/batches/{batch['id']}", json={"quality_status": "RELEASED"})
+            assert released.status_code == 200, released.text
 
 def test_demo_credentials_are_only_disclosed_for_matching_local_demo_admin(client, monkeypatch):
     monkeypatch.setenv("WMS_ENV", "development")
@@ -128,6 +149,19 @@ def test_demo_credentials_are_only_disclosed_for_matching_local_demo_admin(clien
     assert production.json() == {"enabled": False, "setup_required": False, "accounts": []}
 
 
+def test_demo_seed_is_skipped_when_disabled(monkeypatch):
+    monkeypatch.setenv("WMS_SEED_DEMO_DATA", "false")
+    seeded = []
+    monkeypatch.setattr("app.main.seed_demo", lambda _db: seeded.append(True))
+
+    async def run_lifespan():
+        async with app.router.lifespan_context(app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert seeded == []
+
+
 def test_dashboard_and_seeded_inventory_are_database_backed(client):
     with app.state.session_factory() as db:
         seed_demo(db)
@@ -157,10 +191,15 @@ def test_grn_post_creates_batch_stock_and_ledger_and_rejects_duplicate(client):
     }
     posted = client.post("/api/v1/grn", json=payload)
     assert posted.status_code == 201
-    assert posted.json()["status"] == "POSTED"
+    assert posted.json()["status"] == "RECEIVING"
+    _complete_line_grn(client, posted.json()["id"])
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == 24190
     assert client.get("/api/v1/stock-movements").json()[0]["quantity"] == 7
-    assert client.post("/api/v1/grn", json=payload).status_code == 409
+    replay = client.post("/api/v1/grn", json=payload)
+    assert replay.status_code == 201
+    assert replay.json()["id"] == posted.json()["id"]
+    assert replay.json()["replayed"] is True
+    assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == 24190
 
 
 def test_rfid_tag_qr_and_simulated_scan(client):
@@ -263,6 +302,7 @@ def test_searchable_pdf_is_extracted_without_posting_stock(client):
 def test_grn_carton_and_item_verification_gate_stock_posting(client):
     before = client.get("/api/v1/dashboard/summary").json()["physical_stock"]
     staged = client.post("/api/v1/grn", json={
+        "carton_mode": "MANUAL",
         "invoice_number": "CARTON-VERIFY-01",
         "party_name": "Verification Supplier",
         "expected_cartons": 2,
@@ -278,6 +318,7 @@ def test_grn_carton_and_item_verification_gate_stock_posting(client):
     document_id = staged.json()["id"]
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == before
     assert client.post("/api/v1/grn", json={
+        "carton_mode": "MANUAL",
         "invoice_number": "CARTON-VERIFY-01",
         "expected_cartons": 2,
         "lines": [{
@@ -297,8 +338,7 @@ def test_grn_carton_and_item_verification_gate_stock_posting(client):
     mismatch = client.post(f"/api/v1/grn/{document_id}/lines/{line_id}/verify", json={
         "verified_quantity": 11,
     })
-    assert mismatch.status_code == 200
-    assert mismatch.json()["verified"] is False
+    assert mismatch.status_code == 422  # A mismatch now requires explicit acknowledgement and reason.
     assert client.post(f"/api/v1/grn/{document_id}/receive").status_code == 409
     correct = client.post(f"/api/v1/grn/{document_id}/lines/{line_id}/verify", json={
         "verified_quantity": 12,
@@ -348,6 +388,7 @@ def test_grn_carton_and_item_verification_gate_stock_posting(client):
 
 def test_receiving_carton_count_can_be_corrected_but_not_below_scanned_cartons(client):
     payload = {
+        "carton_mode": "MANUAL",
         "party_name": "Carton Count Supplier",
         "lines": [{
             "product_name": "SHOFI-OF TAB 200/200",
@@ -403,6 +444,7 @@ def _create_location(client, warehouse_id, level, code, name, parent_id=None, st
 
 
 def _putaway_direct_grn(client, document_id, letter):
+    _complete_line_grn(client, document_id, release=True)
     task = next(item for item in client.get("/api/v1/storage/putaway").json() if item["document_id"] == document_id)
     warehouse = client.get("/api/v1/warehouses").json()[0]
     locations = client.get(f"/api/v1/warehouses/{warehouse['id']}/locations").json()
@@ -442,6 +484,7 @@ def test_alphabetical_suggestion_and_configurable_multiple_racks(client):
 
 def test_verified_grn_putaway_scan_search_and_location_movement(client):
     staged = client.post("/api/v1/grn", json={
+        "carton_mode": "MANUAL",
         "invoice_number": "PUTAWAY-SCAN-01",
         "party_name": "Storage Test Supplier",
         "expected_cartons": 1,
@@ -489,16 +532,22 @@ def test_verified_grn_putaway_scan_search_and_location_movement(client):
     shelf_two = _create_location(client, warehouse["id"], "SHELF", "PUT-A-R02-S01", "Shelf A-02", rack_two["id"])
     bin_two = _create_location(client, warehouse["id"], "BIN", "PUT-A-R02-S01-B01", "Bin A-02", shelf_two["id"])
     batch = next(item for item in client.get("/api/v1/batches").json() if item["batch_number"] == "PUTAWAY-BATCH-01")
-    moved = client.post("/api/v1/storage/move", json={
+    split_move = client.post("/api/v1/storage/move", json={
         "batch_id": batch["id"],
         "from_location_id": bin_a["id"],
         "to_location_id": bin_two["id"],
         "quantity": 3,
         "reason": "Aisle reorganization",
     })
+    assert split_move.status_code == 409, split_move.text
+    moved = client.post(f"/api/v1/storage/cartons/{carton['id']}/move", json={
+        "location_id": bin_two["id"],
+        "reason": "Aisle reorganization",
+    })
     assert moved.status_code == 200, moved.text
+    assert moved.json()["location"]["code"] == bin_two["code"]
     history = client.get("/api/v1/storage/movements").json()
-    assert history[0]["movement_type"] == "RELOCATION"
+    assert history[0]["movement_type"] == "CARTON_RELOCATION"
     assert history[0]["from_location"]["code"] == bin_a["code"]
     assert history[0]["to_location"]["code"] == bin_two["code"]
     tag = client.post("/api/v1/rfid/tags", json={
@@ -507,12 +556,12 @@ def test_verified_grn_putaway_scan_search_and_location_movement(client):
     }).json()
     scan = client.post("/api/v1/rfid/scans/simulate", json={"epc": tag["epc"]})
     assert scan.status_code == 200
-    assert bin_a["code"] in scan.json()["location"]
     assert bin_two["code"] in scan.json()["location"]
 
 
 def test_mixed_carton_requires_designated_mixed_storage(client):
     staged = client.post("/api/v1/grn", json={
+        "carton_mode": "MANUAL",
         "invoice_number": "MIXED-CARTON-01",
         "party_name": "Mixed Carton Supplier",
         "expected_cartons": 1,
@@ -532,6 +581,9 @@ def test_mixed_carton_requires_designated_mixed_storage(client):
     })
     assert assigned.status_code == 200
     assert assigned.json()["mixed"] is True
+    for line in lines:
+        checked = client.post(f"/api/v1/grn/{grn_id}/lines/{line['id']}/verify", json={"verified_quantity": line["expected_quantity"]})
+        assert checked.status_code == 200
     warehouse = client.get("/api/v1/warehouses").json()[0]
     floor = next(item for item in client.get(f"/api/v1/warehouses/{warehouse['id']}/locations").json() if item["level"] == "FLOOR")
     mixed_location = _create_location(client, warehouse["id"], "MIXED", "WH01-GF-MIXED", "Mixed cartons", floor["id"])
@@ -595,6 +647,7 @@ def test_manually_reviewed_document_posts_existing_document_and_inventory(client
     })
     assert posted.status_code == 201
     assert posted.json()["id"] == document["document_id"]
+    _complete_line_grn(client, posted.json()["id"])
     assert client.get("/api/v1/dashboard/summary").json()["pending_documents"] == 0
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == 24195
 
@@ -612,14 +665,19 @@ def test_sales_order_reserves_fefo_stock_then_dispatches_once(client):
     assert received.status_code == 201
     putaway_location = _putaway_direct_grn(client, received.json()["id"], "B")
     payload = {
-        "order_number": "SO-FEFO-01",
-        "customer_name": "Demo Pharmacy",
+        "document_number": "DC-FEFO-01",
+        "customer_id": client.get("/api/v1/customers").json()[0]["id"],
         "lines": [{"product_id": 1, "quantity": 6}],
     }
     created = client.post("/api/v1/sales/orders", json=payload)
     assert created.status_code == 201
     order_id = created.json()["id"]
-    order = client.get("/api/v1/sales/orders").json()[0]
+    reserved = client.post(f"/api/v1/sales/orders/{order_id}/reserve", json={
+        "client_operation_id": "reserve-core-fefo-01",
+        "expected_order_version": created.json()["version"],
+    })
+    assert reserved.status_code == 200, reserved.text
+    order = reserved.json()
     assert [item["batch"] for item in order["lines"][0]["allocations"]] == ["EARLY-1", "T262767"]
     assert [item["quantity"] for item in order["lines"][0]["allocations"]] == [4, 2]
     assert order["lines"][0]["allocations"][0]["location"]["code"] == putaway_location["code"]
@@ -627,15 +685,37 @@ def test_sales_order_reserves_fefo_stock_then_dispatches_once(client):
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == 24187
 
     insufficient = client.post("/api/v1/sales/orders", json={
-        "order_number": "SO-SHORT-01",
-        "customer_name": "Another Pharmacy",
+        "document_number": "DC-SHORT-01",
+        "customer_id": client.get("/api/v1/customers").json()[0]["id"],
         "lines": [{"product_id": 1, "quantity": 29}],
     })
-    assert insufficient.status_code == 409
-    assert [item["order_number"] for item in client.get("/api/v1/sales/orders").json()] == ["SO-FEFO-01"]
+    assert insufficient.status_code == 201
+    reservation_failure = client.post(f"/api/v1/sales/orders/{insufficient.json()['id']}/reserve", json={
+        "client_operation_id": "reserve-core-short-01",
+        "expected_order_version": insufficient.json()["version"],
+    })
+    assert reservation_failure.status_code == 409
+    assert client.get("/api/v1/sales/orders").json()["total"] == 2
 
-    dispatched = client.post(f"/api/v1/sales/orders/{order_id}/dispatch")
-    assert dispatched.status_code == 201
+    assert client.post(f"/api/v1/sales/orders/{order_id}/dispatch").status_code == 409
+    current = order
+    for allocation in order["lines"][0]["allocations"]:
+        picked = client.post(f"/api/v1/sales/orders/{order_id}/picks", json={
+            "reservation_id": allocation["reservation_id"],
+            "quantity": allocation["quantity"],
+            "client_event_id": f"pick-core-{allocation['reservation_id']}-01",
+            "expected_order_version": current["version"],
+            "carton_id": allocation["carton_id"],
+        })
+        assert picked.status_code == 201, picked.text
+        current = picked.json()["order"]
+    assert current["status"] == "PICKED"
+    dispatched = client.post(f"/api/v1/sales/orders/{order_id}/dispatch", json={
+        "client_operation_id": "dispatch-core-fefo-01",
+        "expected_order_version": current["version"],
+        "operator_confirmation": True,
+    })
+    assert dispatched.status_code == 200
     assert dispatched.json()["status"] == "DISPATCHED"
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == 24181
     dispatch_movements = [
@@ -643,7 +723,11 @@ def test_sales_order_reserves_fefo_stock_then_dispatches_once(client):
         if movement["movement_type"] == "DISPATCH"
     ]
     assert sorted(movement["quantity"] for movement in dispatch_movements) == [-4, -2]
-    assert client.post(f"/api/v1/sales/orders/{order_id}/dispatch").status_code == 409
+    assert client.post(f"/api/v1/sales/orders/{order_id}/dispatch", json={
+        "client_operation_id": "dispatch-core-fefo-second",
+        "expected_order_version": current["version"],
+        "operator_confirmation": True,
+    }).status_code == 409
 
 
 def test_sales_order_supports_fifo_by_receipt_time_and_fefo_by_expiry(client):
@@ -674,27 +758,36 @@ def test_sales_order_supports_fifo_by_receipt_time_and_fefo_by_expiry(client):
     product = next(item for item in client.get("/api/v1/products").json() if item["name"] == "FIFO Test Medicine")
 
     fefo = client.post("/api/v1/sales/orders", json={
-        "order_number": "SO-TEST-FEFO",
-        "customer_name": "Demo Pharmacy",
+        "document_number": "DC-TEST-FEFO",
+        "customer_id": client.get("/api/v1/customers").json()[0]["id"],
         "allocation_strategy": "FEFO",
         "lines": [{"product_id": product["id"], "quantity": 2}],
     })
     fifo = client.post("/api/v1/sales/orders", json={
-        "order_number": "SO-TEST-FIFO",
-        "customer_name": "Demo Pharmacy",
+        "document_number": "DC-TEST-FIFO",
+        "customer_id": client.get("/api/v1/customers").json()[0]["id"],
         "allocation_strategy": "FIFO",
         "lines": [{"product_id": product["id"], "quantity": 2}],
     })
     assert fefo.status_code == 201
     assert fifo.status_code == 201
-    assert fefo.json()["allocation_strategy"] == "FEFO"
-    assert fifo.json()["allocation_strategy"] == "FIFO"
-    orders = {item["order_number"]: item for item in client.get("/api/v1/sales/orders").json()}
-    assert orders["SO-TEST-FEFO"]["lines"][0]["allocations"][0]["batch"] == "FIFO-RECEIVED-SECOND"
-    assert orders["SO-TEST-FIFO"]["lines"][0]["allocations"][0]["batch"] == "FIFO-RECEIVED-FIRST"
+    fefo_reserved = client.post(f"/api/v1/sales/orders/{fefo.json()['id']}/reserve", json={
+        "client_operation_id": "reserve-core-fefo-02",
+        "expected_order_version": fefo.json()["version"],
+    })
+    fifo_reserved = client.post(f"/api/v1/sales/orders/{fifo.json()['id']}/reserve", json={
+        "client_operation_id": "reserve-core-fifo-02",
+        "expected_order_version": fifo.json()["version"],
+    })
+    assert fefo_reserved.status_code == 200
+    assert fifo_reserved.status_code == 200
+    assert fefo_reserved.json()["allocation_strategy"] == "FEFO"
+    assert fifo_reserved.json()["allocation_strategy"] == "FIFO"
+    assert fefo_reserved.json()["lines"][0]["allocations"][0]["batch"] == "FIFO-RECEIVED-SECOND"
+    assert fifo_reserved.json()["lines"][0]["allocations"][0]["batch"] == "FIFO-RECEIVED-FIRST"
     invalid = client.post("/api/v1/sales/orders", json={
-        "order_number": "SO-TEST-INVALID-STRATEGY",
-        "customer_name": "Demo Pharmacy",
+        "document_number": "DC-TEST-INVALID-STRATEGY",
+        "customer_id": client.get("/api/v1/customers").json()[0]["id"],
         "allocation_strategy": "LIFO",
         "lines": [{"product_id": product["id"], "quantity": 1}],
     })
@@ -839,3 +932,96 @@ def test_password_change_requires_current_password_and_revokes_refresh_sessions(
     assert client.post("/api/v1/auth/refresh", json={
         "refresh_token": old_refresh_token,
     }).status_code == 401
+
+
+def test_unused_product_and_zero_stock_batch_can_be_deleted(client):
+    created = client.post("/api/v1/products", json={
+        "code": "DELETE-TEST", "name": "Unused Test Product",
+    })
+    assert created.status_code == 201
+    product_id = created.json()["id"]
+    batch = client.post("/api/v1/batches", json={
+        "product_id": product_id,
+        "batch_number": "DELETE-BATCH",
+        "expiry_date": (date.today() + timedelta(days=365)).isoformat(),
+    })
+    assert batch.status_code == 201
+    batch_id = batch.json()["id"]
+
+    deleted_batch = client.delete(f"/api/v1/batches/{batch_id}")
+    assert deleted_batch.status_code == 200
+    assert deleted_batch.json() == {"id": batch_id, "deleted": True}
+    deleted_product = client.delete(f"/api/v1/products/{product_id}")
+    assert deleted_product.status_code == 200
+    assert deleted_product.json() == {"id": product_id, "deleted": True}
+
+
+def test_product_or_batch_with_stock_history_cannot_be_deleted(client):
+    created = client.post("/api/v1/products", json={
+        "code": "KEEP-TEST", "name": "Historical Test Product",
+    })
+    assert created.status_code == 201
+    product_id = created.json()["id"]
+    batch = client.post("/api/v1/batches", json={
+        "product_id": product_id,
+        "batch_number": "KEEP-BATCH",
+        "expiry_date": (date.today() + timedelta(days=365)).isoformat(),
+    })
+    assert batch.status_code == 201
+    batch_id = batch.json()["id"]
+
+    assert client.delete(f"/api/v1/products/{product_id}").status_code == 409
+    with app.state.session_factory() as db:
+        db.get(Batch, batch_id).quantity = 1
+        db.commit()
+    stocked = client.delete(f"/api/v1/batches/{batch_id}")
+    assert stocked.status_code == 409
+    assert "on-hand stock" in stocked.json()["detail"]
+    with app.state.session_factory() as db:
+        db.get(Batch, batch_id).quantity = 0
+        db.commit()
+    with app.state.session_factory() as db:
+        document = Document(invoice_number="KEEP-HISTORY", status="REVIEW")
+        db.add(document)
+        db.flush()
+        db.add(GrnLineItem(
+            document_id=document.id,
+            line_number=1,
+            product_id=product_id,
+            batch_id=batch_id,
+            expected_quantity=1,
+        ))
+        db.commit()
+
+    blocked = client.delete(f"/api/v1/batches/{batch_id}")
+    assert blocked.status_code == 409
+    assert "receiving history" in blocked.json()["detail"]
+    assert batch_id in [item["id"] for item in client.get("/api/v1/batches").json()]
+
+
+def test_grn_history_exposes_legacy_label_events_as_historical_only(client):
+    with app.state.session_factory() as db:
+        document = Document(invoice_number="LEGACY-LABEL-HISTORY", status="POSTED")
+        db.add(document)
+        db.flush()
+        db.add(ReceivingAudit(
+            document_id=document.id,
+            action="legacy.carton_label_event",
+            operator="legacy-operator",
+            before_json="{}",
+            after_json=json.dumps({
+                "source": "carton_label_events",
+                "source_id": 11,
+                "event_type": "PHYSICAL_PRINT_CONFIRMED",
+                "details": "Historical operator confirmation",
+            }),
+        ))
+        db.commit()
+        document_id = document.id
+
+    response = client.get(f"/api/v1/grn/{document_id}/history")
+    assert response.status_code == 200
+    event = response.json()[0]
+    assert event["action"] == "legacy.carton_label_event"
+    assert event["after"]["event_type"] == "PHYSICAL_PRINT_CONFIRMED"
+    assert "evidence_source" not in event

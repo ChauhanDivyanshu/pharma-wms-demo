@@ -17,6 +17,8 @@ def required_permission(path: str, method: str) -> str | None:
         if path in {"/api/v1/auth/logout", "/api/v1/auth/change-password"}:
             return "auth:self"
         return "auth:write"
+    if path.startswith("/api/v1/variances"):
+        return "reports:read" if method == "GET" else "purchase:write"
     if path.startswith("/api/v1/sales/"):
         return "sales:write" if method != "GET" else "sales:read"
     if path.startswith("/api/v1/rfid/"):
