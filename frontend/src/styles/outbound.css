@@ -44,6 +44,8 @@
 .outbound-pick-table td strong,.outbound-pick-table td small{display:block}
 .outbound-pick-table td strong{max-width:190px}
 .outbound-pick-table td small{max-width:190px;line-height:1.35}
+.outbound-pick-table tr.outbound-pick-complete td{background:#e8f5e9;color:#235d32}
+.outbound-pick-table tr.outbound-pick-complete td strong{color:#235d32}
 .outbound-qty{width:72px;height:30px;border:1px solid #d7e0e2;border-radius:5px;padding:0 6px}
 .outbound-reason{display:block;width:130px;height:27px;margin-top:4px;border:1px solid #d7e0e2;border-radius:5px;padding:0 6px;font:10px "Instrument Sans"}
 .outbound-undo{display:flex;margin-top:5px}
@@ -92,4 +94,9 @@
 .outbound-review-table td{white-space:normal}
 .outbound-review-table input,.outbound-review-table select{width:100%;min-width:82px;height:32px;border:1px solid #d7e0e2;border-radius:5px;padding:0 7px;background:#fff;color:#263638;font:11px "Instrument Sans"}
 .outbound-pick-guidance{margin:8px 0;color:#718083;font-size:10px;line-height:1.5}
+.outbound-match-row td{vertical-align:middle}
+.outbound-match-needed td{background:#fffaf0}
+.outbound-match-confirmed{color:#176b36;font-weight:700}
+.outbound-product-resolution{display:grid;min-width:190px;gap:5px}
+.outbound-product-resolution input,.outbound-product-resolution select{min-width:180px}
 @media(max-width:700px){.outbound-review-head{align-items:flex-start;flex-direction:column}.outbound-source-downloads{justify-content:flex-start}}

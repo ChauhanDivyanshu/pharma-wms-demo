@@ -1,21 +1,19 @@
 import { ChangeEvent, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeft, Download, FileUp, History, Plus, Search, Trash2, Truck,
+  ArrowLeft, Download, FileUp, History, Search, Truck,
 } from "lucide-react";
 
 import { Notice } from "../../components/common/Notice";
 import { PageTitle } from "../../components/common/PageTitle";
 import {
-  api, type Contact, type Product, type SalesDocumentExtraction, type SalesDocumentUpload, type SalesOrder,
-  type SalesOrderEvent, type SalesOrdersPage, type Warehouse,
+  api, type SalesDocumentExtraction, type SalesDocumentUpload, type SalesOrder,
+  type SalesOrderEvent, type SalesOrdersPage,
 } from "../../services/api";
 import { errorMessage } from "../../utils/errorMessage";
 import "../../styles/outbound.css";
 
 
-type EntryMode = "MANUAL" | "PDF";
-type DraftLine = {product_id: string; quantity: string; batch_constraint: string};
 type ReviewLine = {
   serial: number;
   product_id: string;
@@ -24,6 +22,9 @@ type ReviewLine = {
   pack: string;
   batch_constraint: string;
   expiry: string;
+  manufacturer: string;
+  manufacturing_date: string;
+  product_candidates: SalesDocumentExtraction["lines"][number]["product_candidates"];
 };
 type UploadedSource = {intake_id: number; filename: string};
 type UploadBundle = SalesDocumentUpload & {
@@ -52,9 +53,9 @@ type DispatchValidation = {
 };
 
 const newId = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-const emptyDraftLine = (): DraftLine => ({product_id: "", quantity: "1", batch_constraint: ""});
 const humanStatus = (status: string) => status === "DISPATCHED" ? "Dispatch to Party" : status.replaceAll("_", " ");
 const positiveInteger = (value: string) => /^[1-9]\d*$/.test(value);
+const reviewLineKey = (line: ReviewLine) => `${line.serial}|${line.batch_constraint}|${line.product_name}`;
 
 function combineUploadedDocuments(results: Array<{file: File; upload: SalesDocumentUpload}>): UploadBundle {
   if (!results.length) throw new Error("Select at least one delivery challan file.");
@@ -89,21 +90,42 @@ function combineUploadedDocuments(results: Array<{file: File; upload: SalesDocum
   const lines = new Map<string, SalesDocumentExtraction["lines"][number]>();
   for (const {upload} of sources) {
     for (const line of upload.extraction.lines) {
-      const key = `${line.serial}|${(line.batch_constraint || "").trim().toLowerCase()}|${line.product_name.trim().toLowerCase()}`;
+      const key = `${line.serial}|${(line.batch_constraint || "").trim().toLowerCase()}`;
       const existing = lines.get(key);
-      lines.set(key, existing ? {
+      if (!existing) {
+        lines.set(key, line);
+        continue;
+      }
+      const candidates = [...new Map([
+        ...(existing.product_candidates || []),
+        ...(line.product_candidates || []),
+      ].map(product => [product.id, product])).values()];
+      const suggestedIds = [...new Set(
+        [existing.suggested_product_id, line.suggested_product_id]
+          .filter((id): id is number => id !== null),
+      )];
+      lines.set(key, {
         ...existing,
+        product_name: line.product_name.length > existing.product_name.length
+          ? line.product_name
+          : existing.product_name,
         product_code: existing.product_code || line.product_code,
         pack: existing.pack || line.pack,
+        manufacturer: existing.manufacturer || line.manufacturer,
+        manufacturing_date: existing.manufacturing_date || line.manufacturing_date,
+        hsn: existing.hsn || line.hsn,
         batch_constraint: existing.batch_constraint || line.batch_constraint,
         expiry: existing.expiry || line.expiry,
         quantity: existing.quantity ?? line.quantity,
-        product_candidates: existing.product_candidates.length
-          ? existing.product_candidates
-          : line.product_candidates,
-        suggested_product_id: existing.suggested_product_id ?? line.suggested_product_id,
-        match_status: existing.match_status === "EXACT" ? existing.match_status : line.match_status,
-      } : line);
+        quantity_unit: existing.quantity_unit || line.quantity_unit,
+        product_candidates: candidates,
+        suggested_product_id: candidates.length === 1 && suggestedIds.length === 1 ? suggestedIds[0] : null,
+        match_status: candidates.length === 1 && suggestedIds.length === 1
+          ? "EXACT"
+          : candidates.length > 1
+            ? "AMBIGUOUS"
+            : "UNRESOLVED",
+      });
     }
   }
   const extraction = sources[0].upload.extraction;
@@ -148,24 +170,12 @@ function formatWarehouseTime(value: string | null | undefined, timezone: string)
 
 export function Outbound() {
   const client = useQueryClient();
-  const [mode, setMode] = useState<EntryMode>("MANUAL");
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(null);
-  const [editingOrderId, setEditingOrderId] = useState<number | null>(null);
-  const [documentNumber, setDocumentNumber] = useState("");
-  const [documentDate, setDocumentDate] = useState("");
-  const [customerId, setCustomerId] = useState("");
-  const [warehouseId, setWarehouseId] = useState("");
-  const [allocationStrategy, setAllocationStrategy] = useState<"FEFO" | "FIFO">("FEFO");
-  const [reference, setReference] = useState("");
-  const [remarks, setRemarks] = useState("");
-  const [draftLines, setDraftLines] = useState<DraftLine[]>([emptyDraftLine()]);
   const [notice, setNotice] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [uploadedDocument, setUploadedDocument] = useState<UploadBundle | null>(null);
-  const [reviewCustomerId, setReviewCustomerId] = useState("");
   const [reviewLines, setReviewLines] = useState<ReviewLine[]>([]);
-  const [reviewDocumentNumber, setReviewDocumentNumber] = useState("");
-  const [reviewDocumentDate, setReviewDocumentDate] = useState("");
+  const [productSearch, setProductSearch] = useState<Record<string, string>>({});
   const [pickAmounts, setPickAmounts] = useState<Record<number, string>>({});
   const [pickReasons, setPickReasons] = useState<Record<number, string>>({});
   const [filters, setFilters] = useState<OrderFilters>({
@@ -173,18 +183,6 @@ export function Outbound() {
   });
   const [page, setPage] = useState(1);
 
-  const products = useQuery({
-    queryKey: ["products"],
-    queryFn: async () => (await api.get<Product[]>("/products")).data.filter(item => item.active),
-  });
-  const customers = useQuery({
-    queryKey: ["customers"],
-    queryFn: async () => (await api.get<Contact[]>("/customers")).data.filter(item => item.active),
-  });
-  const warehouses = useQuery({
-    queryKey: ["warehouses"],
-    queryFn: async () => (await api.get<Warehouse[]>("/warehouses")).data.filter(item => item.active),
-  });
   const orderParams = {
     page,
     page_size: 20,
@@ -212,6 +210,24 @@ export function Outbound() {
     enabled: selectedOrderId !== null,
     queryFn: async () => (await api.get<SalesOrderEvent[]>(`/sales/orders/${selectedOrderId}/events`)).data,
   });
+  const unresolvedLines = reviewLines.filter(line => !line.product_id);
+  const productMatchQueries = useQueries({
+    queries: unresolvedLines.map(line => {
+      const query = productSearch[reviewLineKey(line)] ?? line.product_name;
+      return {
+        queryKey: ["sales-product-matches", reviewLineKey(line), query],
+        enabled: Boolean(uploadedDocument && query.trim().length >= 2),
+        queryFn: async () => (await api.get<Array<{id: number; code: string; name: string; pack: string}>>(
+          "/sales/product-matches",
+          {params: {query}},
+        )).data,
+      };
+    }),
+  });
+  const productMatchesByLine = new Map(unresolvedLines.map((line, index) => [
+    reviewLineKey(line),
+    productMatchQueries[index]?.data || [],
+  ]));
 
   const invalidateSales = async (orderId?: number) => {
     await Promise.all([
@@ -225,41 +241,6 @@ export function Outbound() {
       client.invalidateQueries({queryKey: ["ledger"]}),
     ]);
   };
-
-  const saveDraft = useMutation({
-    mutationFn: async () => {
-      if (!customerId) throw new Error("Select an active customer.");
-      if (!draftLines.length || draftLines.some(line => !line.product_id || !positiveInteger(line.quantity))) {
-        throw new Error("Choose a product and enter a positive whole quantity for every line.");
-      }
-      const payload = {
-        client_operation_id: editingOrderId ? undefined : newId(),
-        document_number: documentNumber.trim() || null,
-        customer_id: Number(customerId),
-        document_date: documentDate || null,
-        warehouse_id: warehouseId ? Number(warehouseId) : null,
-        allocation_strategy: allocationStrategy,
-        reference: reference.trim(),
-        remarks: remarks.trim(),
-        lines: draftLines.map(line => ({
-          product_id: Number(line.product_id),
-          quantity: Number(line.quantity),
-          batch_constraint: line.batch_constraint.trim() || null,
-        })),
-      };
-      if (editingOrderId) {
-        return (await api.put<SalesOrder>(`/sales/orders/${editingOrderId}`, payload)).data;
-      }
-      return (await api.post<SalesOrder>("/sales/orders", payload)).data;
-    },
-    onSuccess: async order => {
-      setNotice(`Draft ${order.document_number} saved. No stock has been reserved.`);
-      setEditingOrderId(null);
-      setSelectedOrderId(order.id);
-      await invalidateSales(order.id);
-    },
-    onError: error => setNotice(errorMessage(error)),
-  });
 
   const upload = useMutation({
     mutationFn: async (selectedFiles: File[]) => {
@@ -280,12 +261,7 @@ export function Outbound() {
         return;
       }
       setUploadedDocument(result);
-      setReviewDocumentNumber(result.extraction.document_number || "");
-      setReviewDocumentDate(result.extraction.document_date || "");
-      const matchingCustomer = customers.data?.find(
-        customer => customer.name.trim().toLowerCase() === result.extraction.party_name.trim().toLowerCase(),
-      );
-      setReviewCustomerId(matchingCustomer ? String(matchingCustomer.id) : "");
+      setProductSearch({});
       setReviewLines(result.extraction.lines.map(line => ({
         serial: line.serial,
         product_id: line.suggested_product_id ? String(line.suggested_product_id) : "",
@@ -294,10 +270,16 @@ export function Outbound() {
         pack: line.pack || "",
         batch_constraint: line.batch_constraint || "",
         expiry: line.expiry || "",
+        manufacturer: line.manufacturer || "",
+        manufacturing_date: line.manufacturing_date || "",
+        product_candidates: line.product_candidates || [],
       })));
+      const unmatched = result.extraction.lines.filter(line => line.match_status !== "EXACT").length;
       setNotice(result.duplicate
-        ? "Existing upload records were loaded. Review the extracted line items before saving."
-        : "Challan extracted for review only. No stock has been reserved.");
+        ? "This file was uploaded before. The saved extraction is ready to continue."
+        : unmatched
+          ? `${result.extraction.lines.length} line(s) extracted. Resolve the highlighted product matches before creating the order.`
+          : `${result.extraction.lines.length} line(s) matched. Review the read-only rows and create the order to reserve stock.`);
     },
     onError: error => setNotice(errorMessage(error)),
   });
@@ -305,18 +287,17 @@ export function Outbound() {
   const review = useMutation({
     mutationFn: async () => {
       if (!uploadedDocument) throw new Error("Upload a challan before confirming review.");
-      if (!reviewCustomerId) throw new Error("Select an active customer.");
       if (!reviewLines.length || reviewLines.some(line =>
         !line.product_id || !line.product_name.trim() || !positiveInteger(line.quantity),
       )) {
-        throw new Error("Resolve every product and enter a positive whole quantity before saving.");
+        throw new Error("Resolve every product and confirm each extracted quantity before continuing.");
       }
       const body = {
         client_operation_id: newId(),
         supporting_intake_ids: uploadedDocument.supporting_intake_ids,
-        document_number: reviewDocumentNumber.trim() || null,
-        customer_id: Number(reviewCustomerId),
-        document_date: reviewDocumentDate || null,
+        document_number: uploadedDocument.extraction.document_number || null,
+        party_name: uploadedDocument.extraction.party_name || null,
+        document_date: uploadedDocument.extraction.document_date || null,
         lines: reviewLines.map(line => ({
           product_id: Number(line.product_id),
           quantity: Number(line.quantity),
@@ -325,13 +306,24 @@ export function Outbound() {
           batch_constraint: line.batch_constraint.trim() || null,
         })),
       };
-      return (await api.post<SalesOrder>(
+      const created = (await api.post<SalesOrder>(
         `/sales/documents/${uploadedDocument.intake_id}/review`,
         body,
       )).data;
+      try {
+        const reserved = (await api.post<SalesOrder>(
+          `/sales/orders/${created.id}/reserve`,
+          {client_operation_id: newId(), expected_order_version: created.version},
+        )).data;
+        return {order: reserved, reservationError: ""};
+      } catch (error) {
+        return {order: created, reservationError: errorMessage(error)};
+      }
     },
-    onSuccess: async order => {
-      setNotice(`Reviewed challan ${order.document_number} saved as a draft. No stock has been reserved.`);
+    onSuccess: async ({order, reservationError}) => {
+      setNotice(reservationError
+        ? `Order ${order.document_number} was saved, but stock reservation failed: ${reservationError}`
+        : `Order ${order.document_number} created and stock reserved. Begin picking its allocations.`);
       setSelectedOrderId(order.id);
       await invalidateSales(order.id);
     },
@@ -460,29 +452,8 @@ export function Outbound() {
     && currentOrder
     && validate.data.order_version === currentOrder.version;
 
-  const updateDraftLine = (index: number, patch: Partial<DraftLine>) => {
-    setDraftLines(previous => previous.map((line, position) => position === index ? {...line, ...patch} : line));
-  };
   const updateReviewLine = (index: number, patch: Partial<ReviewLine>) => {
     setReviewLines(previous => previous.map((line, position) => position === index ? {...line, ...patch} : line));
-  };
-
-  const beginEditing = (order: SalesOrder) => {
-    setEditingOrderId(order.id);
-    setSelectedOrderId(null);
-    setMode("MANUAL");
-    setDocumentNumber(order.document_number === order.order_number ? "" : order.document_number);
-    setDocumentDate(order.document_date || "");
-    setCustomerId(order.customer_id ? String(order.customer_id) : "");
-    setWarehouseId(order.warehouse_id ? String(order.warehouse_id) : "");
-    setAllocationStrategy(order.allocation_strategy);
-    setReference(order.reference);
-    setRemarks(order.remarks);
-    setDraftLines(order.lines.map(line => ({
-      product_id: String(line.product_id),
-      quantity: String(line.quantity),
-      batch_constraint: line.batch_constraint || "",
-    })));
   };
 
   const onFileSelected = (event: ChangeEvent<HTMLInputElement>) => {
@@ -490,6 +461,7 @@ export function Outbound() {
     setFiles(selected);
     setUploadedDocument(null);
     setReviewLines([]);
+    setProductSearch({});
     if (selected.length > 2) {
       setFiles(selected.slice(0, 2));
       setNotice("Select up to two supporting files for one delivery challan.");
@@ -603,7 +575,6 @@ export function Outbound() {
                     `/sales/documents/${currentOrder.source_document_id}/file`,
                     `${currentOrder.document_number}-source.pdf`,
                   ).catch(error => setNotice(errorMessage(error)))}><FileUp size={15}/> Original upload</button>}
-                {currentOrder.status === "DRAFT" && <button className="button secondary" onClick={() => beginEditing(currentOrder)}>Edit draft</button>}
                 {!["DISPATCHED", "CANCELLED"].includes(currentOrder.status) && <button className="button light" onClick={() => handleCancel(currentOrder)}>Cancel order</button>}
               </div>
             </article>
@@ -669,7 +640,7 @@ export function Outbound() {
                           }))
                           .filter(item => item.quantity > 0);
                         return (
-                          <tr key={allocation.reservation_id}>
+                          <tr className={allocation.remaining_quantity === 0 ? "outbound-pick-complete" : ""} key={allocation.reservation_id}>
                             <td><strong>{line.line_number}. {line.product}</strong><small>{line.product_code}</small></td>
                             <td>{allocation.batch}<small>Expiry {allocation.expiry_date} · {allocation.quality_status}</small></td>
                             <td>{allocation.location ? `${allocation.location.section || "—"} · ${allocation.location.code}` : "Location unavailable"}
@@ -772,99 +743,92 @@ export function Outbound() {
       </div>
       {summary.isError && <Notice error="Sales summary could not be loaded."/>}
 
-      <div className="outbound-entry-tabs" role="tablist" aria-label="Delivery challan entry method">
-        <button className={mode === "MANUAL" ? "active" : ""} onClick={() => setMode("MANUAL")}>Manual challan</button>
-        <button className={mode === "PDF" ? "active" : ""} onClick={() => setMode("PDF")}>Upload PDF / image</button>
-      </div>
-
-      {mode === "MANUAL" ? (
-        <article className="card pad outbound-entry">
-          <div className="section-title"><span className="step">01</span><div><h2>{editingOrderId ? "Edit sales order draft" : "Create delivery challan"}</h2><p>Save a draft first. Saving a draft does not reserve or deduct stock.</p></div></div>
-          {customers.isError && <Notice error="Customer master could not be loaded; retry before creating a challan."/>}
-          {products.isError && <Notice error="Product master could not be loaded; retry before creating a challan."/>}
-          <div className="outbound-form-grid">
-            <label>DC / challan number <span>Optional — generated when saved</span><input value={documentNumber} maxLength={60} onChange={event => setDocumentNumber(event.target.value)} placeholder="e.g. CF/2026/001"/></label>
-            <label>Document date<input type="date" value={documentDate} onChange={event => setDocumentDate(event.target.value)}/></label>
-            <label>Customer / party<select value={customerId} onChange={event => setCustomerId(event.target.value)}><option value="">Select active customer</option>{customers.data?.map(customer => <option key={customer.id} value={customer.id}>{customer.name} · {customer.code}</option>)}</select></label>
-            <label>Source warehouse<select value={warehouseId} onChange={event => setWarehouseId(event.target.value)}><option value="">Any eligible warehouse</option>{warehouses.data?.map(warehouse => <option key={warehouse.id} value={warehouse.id}>{warehouse.name} · {warehouse.code}</option>)}</select></label>
-            <label>Allocation strategy<select value={allocationStrategy} onChange={event => setAllocationStrategy(event.target.value as "FEFO" | "FIFO")}><option value="FEFO">FEFO · earliest expiry</option><option value="FIFO">FIFO · earliest receipt</option></select></label>
-            <label>Reference<input value={reference} maxLength={120} onChange={event => setReference(event.target.value)} placeholder="Optional order reference"/></label>
-            <label className="outbound-wide">Remarks<textarea rows={2} maxLength={2000} value={remarks} onChange={event => setRemarks(event.target.value)} placeholder="Optional dispatch instructions"/></label>
-          </div>
-
-          <div className="outbound-lines-heading"><div><h3>Product lines</h3><p>Required quantities are strict whole stock units. Pack size is descriptive; no conversion is assumed.</p></div><button className="button secondary" onClick={() => setDraftLines(lines => [...lines, emptyDraftLine()])}><Plus size={15}/> Add line</button></div>
-          {draftLines.map((line, index) => {
-            const product = products.data?.find(item => String(item.id) === line.product_id);
-            return <div className="outbound-draft-row" key={`draft-${index}`}>
-              <label>Product<select value={line.product_id} onChange={event => updateDraftLine(index, {product_id: event.target.value})}><option value="">Select active product</option>{products.data?.map(item => <option key={item.id} value={item.id}>{item.code} · {item.name}</option>)}</select></label>
-              <label>Pack / stock unit<input value={product ? `${product.pack || "—"} · ${product.unit}` : ""} readOnly placeholder="From product master"/></label>
-              <label>Required qty<input type="number" min="1" step="1" value={line.quantity} onChange={event => updateDraftLine(index, {quantity: event.target.value})}/></label>
-              <label>Batch constraint (optional)<input maxLength={60} value={line.batch_constraint} onChange={event => updateDraftLine(index, {batch_constraint: event.target.value})} placeholder="Exact batch if DC specifies"/></label>
-              <button className="button light outbound-remove" disabled={draftLines.length === 1} aria-label={`Remove product line ${index + 1}`} onClick={() => setDraftLines(lines => lines.filter((_, position) => position !== index))}><Trash2 size={15}/></button>
-            </div>;
-          })}
-          <div className="outbound-form-footer">
-            {editingOrderId && <button className="button light" onClick={() => {setEditingOrderId(null);setDraftLines([emptyDraftLine()]);}}>Stop editing</button>}
-            <button className="button primary" disabled={saveDraft.isPending || customers.isLoading || products.isLoading} onClick={() => saveDraft.mutate()}>
-              {saveDraft.isPending ? "Saving…" : editingOrderId ? "Save draft changes" : "Save draft"}
-            </button>
-          </div>
-        </article>
-      ) : (
-        <article className="card pad outbound-entry">
-          <div className="section-title"><span className="step">01</span><div><h2>Upload delivery challan</h2><p>Select the challan and packing slip together. Up to two searchable or scanned PDF / image files, 20 MB each.</p></div></div>
-          <div className="outbound-upload-control">
-            <input type="file" multiple accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" onChange={onFileSelected}/>
-            <button className="button primary" disabled={!files.length || upload.isPending} onClick={() => files.length > 0 && upload.mutate(files)}><FileUp size={15}/>{upload.isPending ? "Extracting…" : "Upload & extract"}</button>
-          </div>
-          {files.length > 0 && <div className="outbound-selected-files">{files.map(file => file.name).join(" · ")}</div>}
-          {upload.isError && <Notice error={errorMessage(upload.error)}/>}
-          {uploadedDocument && (
-            <div className="outbound-review">
-              <div className="outbound-review-head">
-                <div><h3>Review extracted fields</h3><p>{uploadedDocument.extraction.document_number || "No DC number detected"} · {uploadedDocument.extraction.party_name || "Party not detected"} · {uploadedDocument.extraction.lines.length} items</p></div>
-                <div className="outbound-source-downloads">{uploadedDocument.source_files.map(source => (
-                  <button className="button light" key={source.intake_id} onClick={() => downloadFile(
-                    `/sales/documents/${source.intake_id}/file`,
-                    source.filename,
-                  ).catch(error => setNotice(errorMessage(error)))}><Download size={15}/>{uploadedDocument.source_files.length > 1 ? `Open ${source.filename}` : "Open original"}</button>
-                ))}</div>
+      <article className="card pad outbound-entry">
+        <div className="section-title"><span className="step">01</span><div><h2>Upload sales challan</h2><p>Upload the challan, packing slip, or both for one delivery. OCR extracts line items and matches products before stock is reserved.</p></div></div>
+        <div className="outbound-upload-control">
+          <input type="file" multiple accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" onChange={onFileSelected}/>
+          <button className="button primary" disabled={!files.length || upload.isPending} onClick={() => files.length > 0 && upload.mutate(files)}><FileUp size={15}/>{upload.isPending ? "Extracting…" : "Upload & extract"}</button>
+        </div>
+        {files.length > 0 && <div className="outbound-selected-files">{files.map(file => file.name).join(" · ")}</div>}
+        {upload.isError && <Notice error={errorMessage(upload.error)}/>}
+        {uploadedDocument && (
+          <div className="outbound-review">
+            <div className="outbound-review-head">
+              <div>
+                <h3>Extracted delivery lines</h3>
+                <p>{uploadedDocument.extraction.document_number || "No challan number detected"} · {uploadedDocument.extraction.party_name || "Party not detected"} · {reviewLines.length} items</p>
+                <small>{(uploadedDocument.extraction.document_format || "DELIVERY_CHALLAN").replaceAll("_", " ")} · {uploadedDocument.extraction.document_date || "Date not detected"} · Cases {uploadedDocument.extraction.cases ?? "—"}</small>
               </div>
-              {uploadedDocument.extraction.warnings.map(warning => <div className="notice" key={warning}>{warning}</div>)}
-              {customers.isError && <Notice error="Customer master could not be loaded."/>}
-              {products.isError && <Notice error="Product master could not be loaded."/>}
-              <div className="outbound-form-grid">
-                <label>DC / challan number<input value={reviewDocumentNumber} onChange={event => setReviewDocumentNumber(event.target.value)} maxLength={60}/></label>
-                <label>Document date<input type="date" value={reviewDocumentDate} onChange={event => setReviewDocumentDate(event.target.value)}/></label>
-                <label>Confirm active customer<select value={reviewCustomerId} onChange={event => setReviewCustomerId(event.target.value)}><option value="">Select customer master record</option>{customers.data?.map(customer => <option key={customer.id} value={customer.id}>{customer.name} · {customer.code}</option>)}</select></label>
-              </div>
-              <div className="outbound-review-table-wrap">
-                <table className="data-table outbound-review-table">
-                  <thead><tr><th>S.No.</th><th>Extracted product</th><th>Match active product</th><th>Pack</th><th>Batch</th><th>Expiry</th><th>Invoice qty</th><th>Action</th></tr></thead>
-                  <tbody>{reviewLines.map((line, index) => (
-                    <tr key={`review-${line.serial}-${index}`}>
-                      <td>{line.serial}</td>
-                      <td><input aria-label={`Product name on line ${line.serial}`} value={line.product_name} onChange={event => updateReviewLine(index, {product_name: event.target.value})}/></td>
-                      <td><select aria-label={`Match product for line ${line.serial}`} value={line.product_id} onChange={event => updateReviewLine(index, {product_id: event.target.value})}><option value="">Select / resolve product</option>{products.data?.map(product => <option key={product.id} value={product.id}>{product.code} · {product.name}</option>)}</select></td>
-                      <td><input aria-label={`Pack for line ${line.serial}`} value={line.pack} onChange={event => updateReviewLine(index, {pack: event.target.value})}/></td>
-                      <td><input aria-label={`Batch for line ${line.serial}`} value={line.batch_constraint} onChange={event => updateReviewLine(index, {batch_constraint: event.target.value})}/></td>
-                      <td>{line.expiry || "—"}</td>
-                      <td><input aria-label={`Invoice quantity for line ${line.serial}`} type="number" min="1" step="1" value={line.quantity} onChange={event => updateReviewLine(index, {quantity: event.target.value})}/></td>
-                      <td><button className="button light" aria-label={`Remove extracted line ${line.serial}`} onClick={() => setReviewLines(lines => lines.filter((_, position) => position !== index))}><Trash2 size={14}/> Remove</button></td>
-                    </tr>
-                  ))}</tbody>
-                </table>
-              </div>
-              <p className="outbound-pick-guidance">After saving this order and reserving available stock, use Pick on each allocation in the order detail. Picks cannot be recorded before stock is reserved.</p>
-              <div className="outbound-form-footer">
-                <button className="button secondary" onClick={() => setReviewLines(lines => [...lines, {serial: lines.reduce((max, line) => Math.max(max, line.serial), 0) + 1, product_id: "", quantity: "", product_name: "", pack: "", batch_constraint: "", expiry: ""}])}><Plus size={15}/> Add line</button>
-                <button className="button primary" disabled={review.isPending || !reviewLines.length} onClick={() => review.mutate()}>{review.isPending ? "Saving reviewed draft…" : "Confirm review & save draft"}</button>
-              </div>
+              <div className="outbound-source-downloads">{uploadedDocument.source_files.map(source => (
+                <button className="button light" key={source.intake_id} onClick={() => downloadFile(
+                  `/sales/documents/${source.intake_id}/file`,
+                  source.filename,
+                ).catch(error => setNotice(errorMessage(error)))}><Download size={15}/>{uploadedDocument.source_files.length > 1 ? `Open ${source.filename}` : "Open original"}</button>
+              ))}</div>
             </div>
-          )}
-        </article>
-      )}
-      {saveDraft.isError && <Notice error={errorMessage(saveDraft.error)}/>}
+            {uploadedDocument.extraction.warnings.map(warning => <div className="notice" key={warning}>{warning}</div>)}
+            {productMatchQueries.some(query => query.isError) && <Notice error="A product lookup failed. Retry the product search before creating the order."/>}
+            <div className="outbound-review-table-wrap">
+              <table className="data-table outbound-review-table">
+                <thead><tr><th>S.No.</th><th>Product on document</th><th>Pack</th><th>Manufacturer</th><th>Batch</th><th>Mfg.</th><th>Expiry</th><th>Qty</th><th>Product match</th></tr></thead>
+                <tbody>{reviewLines.map((line, index) => {
+                const key = reviewLineKey(line);
+                  const options = [...new Map([
+                    ...line.product_candidates,
+                  ...(productMatchesByLine.get(key) || []),
+                  ].map(product => [product.id, product])).values()];
+                  const chosen = options.find(product => String(product.id) === line.product_id);
+                  return (
+                    <tr className={line.product_id ? "outbound-match-row" : "outbound-match-row outbound-match-needed"} key={`review-${line.serial}-${index}`}>
+                      <td>{line.serial}</td>
+                      <td>{line.product_name || "Name not detected"}</td>
+                      <td>{line.pack || "—"}</td>
+                      <td>{line.manufacturer || "—"}</td>
+                      <td>{line.batch_constraint || "—"}</td>
+                      <td>{line.manufacturing_date || "—"}</td>
+                      <td>{line.expiry || "—"}</td>
+                      <td>{line.quantity || "—"}</td>
+                      <td>
+                        {line.product_id ? (
+                          <span className="outbound-match-confirmed">{chosen ? `${chosen.code} · ${chosen.name}` : "Matched automatically"}</span>
+                        ) : (
+                          <div className="outbound-product-resolution">
+                            <input
+                              aria-label={`Search product for line ${line.serial}`}
+                              value={productSearch[key] ?? line.product_name}
+                              onChange={event => setProductSearch(previous => ({...previous, [key]: event.target.value}))}
+                              placeholder="Search product name or code"
+                            />
+                            <select
+                              aria-label={`Resolve product for line ${line.serial}`}
+                              value={line.product_id}
+                              onChange={event => updateReviewLine(index, {product_id: event.target.value})}
+                            >
+                              <option value="">Select matching product</option>
+                              {options.map(product => <option key={product.id} value={product.id}>{product.code} · {product.name}</option>)}
+                            </select>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            </div>
+            <p className="outbound-pick-guidance">Extracted document values stay read-only. Only unmatched product identities need selection; customer names are kept from the challan without creating duplicate master records.</p>
+            <div className="outbound-form-footer">
+              <button className="button primary" disabled={
+                review.isPending
+                || !reviewLines.length
+                || !uploadedDocument.extraction.party_name.trim()
+                || reviewLines.some(line => !line.product_id || !positiveInteger(line.quantity))
+              } onClick={() => review.mutate()}>
+                {review.isPending ? "Creating order & reserving…" : "Create order & reserve stock"}
+              </button>
+            </div>
+          </div>
+        )}
+      </article>
       {review.isError && <Notice error={errorMessage(review.error)}/>}
 
       <article className="card pad outbound-register">
@@ -889,7 +853,6 @@ export function Outbound() {
                 </button>
                 <div className="outbound-list-actions">
                   <button className="button light" onClick={() => setSelectedOrderId(order.id)}>View / continue</button>
-                  {order.status === "DRAFT" && <button className="button secondary" onClick={() => beginEditing(order)}>Edit draft</button>}
                 </div>
               </div>
             ))}

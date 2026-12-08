@@ -445,6 +445,130 @@ def test_pdf_intake_is_review_only_duplicate_safe_and_creates_canonical_draft(cl
     assert exported.content.startswith(b"%PDF-")
 
 
+def test_document_party_snapshot_and_scoped_product_lookup(client):
+    stock = create_test_stock(client, quantity=10, carton=False)
+    with app.state.session_factory() as db:
+        product = db.get(Product, stock["product_id"])
+        product_name = product.name
+        product_pack = product.pack
+
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((50, 60), "DELIVERY CHALLAN No DC-UNMATCHED-1 Date 12/12/2026")
+    page.insert_text((50, 82), "Party: New Wholesale Party")
+    page.insert_text((50, 130), "S No Product Name Batch Exp Qty")
+    page.insert_text((50, 152), f"1 {product_name} OUT-UNMATCHED-1 08/28 3")
+    content = pdf.tobytes()
+    pdf.close()
+
+    uploaded = client.post(
+        "/api/v1/sales/documents/extract",
+        files={"file": ("unmatched-party.pdf", content, "application/pdf")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    extraction = uploaded.json()["extraction"]
+    assert extraction["lines"][0]["match_status"] == "EXACT"
+
+    matches = client.get(
+        "/api/v1/sales/product-matches",
+        params={"query": product_name},
+    )
+    assert matches.status_code == 200
+    assert any(item["id"] == stock["product_id"] for item in matches.json())
+
+    reviewed = client.post(
+        f"/api/v1/sales/documents/{uploaded.json()['intake_id']}/review",
+        json={
+            "client_operation_id": f"review-{secrets_token()}",
+            "party_name": "New Wholesale Party",
+            "document_date": "2026-12-12",
+            "lines": [{
+                "product_id": stock["product_id"],
+                "quantity": 3,
+                "product_name_snapshot": product_name,
+                "pack_snapshot": product_pack,
+                "batch_constraint": None,
+            }],
+        },
+    )
+    assert reviewed.status_code == 201, reviewed.text
+    assert reviewed.json()["customer_id"] is None
+    assert reviewed.json()["customer_name"] == "New Wholesale Party"
+    with app.state.session_factory() as db:
+        assert db.scalar(func_count_reservations()) == 0
+    reserved = client.post(
+        f"/api/v1/sales/orders/{reviewed.json()['id']}/reserve",
+        json={
+            "client_operation_id": f"reserve-{secrets_token()}",
+            "expected_order_version": reviewed.json()["version"],
+        },
+    )
+    assert reserved.status_code == 200, reserved.text
+    assert reserved.json()["status"] == "RESERVED"
+    assert reserved.json()["customer_name"] == "New Wholesale Party"
+    with app.state.session_factory() as db:
+        assert db.scalar(func_count_reservations()) == 1
+    allocation = reserved.json()["lines"][0]["allocations"][0]
+    picked = client.post(
+        f"/api/v1/sales/orders/{reviewed.json()['id']}/picks",
+        json={
+            "reservation_id": allocation["reservation_id"],
+            "quantity": 3,
+            "client_event_id": f"pick-{secrets_token()}",
+            "expected_order_version": reserved.json()["version"],
+        },
+    )
+    assert picked.status_code == 201, picked.text
+    picked_order = picked.json()["order"]
+    assert picked_order["status"] == "PICKED"
+    checked = client.post(
+        f"/api/v1/sales/orders/{picked_order['id']}/validate",
+        params={"expected_order_version": picked_order["version"]},
+    )
+    assert checked.status_code == 200
+    assert checked.json()["eligible"] is True
+    dispatched = client.post(
+        f"/api/v1/sales/orders/{picked_order['id']}/dispatch",
+        json={
+            "client_operation_id": f"dispatch-{secrets_token()}",
+            "expected_order_version": picked_order["version"],
+            "operator_confirmation": True,
+        },
+    )
+    assert dispatched.status_code == 200, dispatched.text
+    assert dispatched.json()["status"] == "DISPATCHED"
+    with app.state.session_factory() as db:
+        assert db.get(Batch, stock["batch_id"]).quantity == 7
+
+    role = client.post("/api/v1/admin/roles", json={
+        "code": "sales_ocr_lookup_test",
+        "display_name": "Sales OCR Lookup",
+        "permission_codes": ["sales.ocr"],
+        "visible_modules": ["outbound"],
+    })
+    assert role.status_code == 201, role.text
+    user = client.post("/api/v1/admin/users", json={
+        "full_name": "Sales OCR Lookup",
+        "username": "sales.ocr.lookup",
+        "password": "Sales-OCR-Lookup-2026",
+        "role_ids": [role.json()["id"]],
+        "must_change_password": False,
+    })
+    assert user.status_code == 201, user.text
+    login = client.post("/api/v1/auth/login", json={
+        "username": "sales.ocr.lookup",
+        "password": "Sales-OCR-Lookup-2026",
+    })
+    assert login.status_code == 200
+    lookup_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    assert client.get(
+        "/api/v1/sales/product-matches",
+        params={"query": product_name},
+        headers=lookup_headers,
+    ).status_code == 200
+    assert client.get("/api/v1/products", headers=lookup_headers).status_code == 403
+
+
 def func_count_reservations():
     return select(func.count(StockReservation.id))
 

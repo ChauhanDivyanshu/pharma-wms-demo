@@ -73,6 +73,37 @@ def _sanitized_pdf(layout):
     return content
 
 
+def _detailed_challan_with_footer():
+    document = fitz.open()
+    page = document.new_page(width=842, height=612)
+    headers = [
+        (22, "S.N."), (49, "HSN"), (103, "Product"), (264, "Pack"),
+        (320, "Batch"), (386, "MFG.BY"), (444, "MFG"), (476, "EXP"),
+        (502, "QTY.in"), (551, "MRP"), (598, "Rate"),
+    ]
+    for x, label in headers:
+        page.insert_text((x, 100), label, fontsize=8)
+    for index, (batch, expiry, quantity) in enumerate(_ROWS, start=1):
+        y = 120 + (index - 1) * 10.5
+        cells = [
+            (22, f"{index}."), (49, "30049099"),
+            (103, f"SYNTHETIC MEDICINE {index:02}"),
+            (264, "10X10(BL)"), (320, batch), (386, f"SYNTHETIC MAKER {index:02}"),
+            (444, "9/26"), (476, expiry), (502, str(quantity)),
+            (551, "61.27"), (598, "2.50%"),
+        ]
+        for x, value in cells:
+            page.insert_text((x, y), value, fontsize=7)
+    for x, value in [
+        (22, "28"), (103, "0.00 0.00"), (264, "0.00"), (320, "0.00"),
+        (386, "0.00"), (444, "0.00"), (476, "0.00"), (502, "0.00"),
+    ]:
+        page.insert_text((x, 400), value, fontsize=8)
+    content = document.tobytes()
+    document.close()
+    return content
+
+
 @pytest.mark.parametrize("layout", ["packing-slip", "challan"])
 def test_sanitized_marg_layouts_extract_reviewable_sales_lines(layout):
     result = extract_delivery_challan(_sanitized_pdf(layout), f"{layout}.pdf")
@@ -95,3 +126,15 @@ def test_sanitized_marg_layouts_extract_reviewable_sales_lines(layout):
     ]
     assert all(line["review_status"] == "REVIEW_REQUIRED" for line in result["lines"])
     assert any("verify product, batch and quantity" in warning for warning in result["warnings"])
+
+
+def test_detailed_challan_ignores_numeric_footer_that_looks_like_a_row():
+    result = extract_delivery_challan(
+        _detailed_challan_with_footer(),
+        "detailed-challan.pdf",
+    )
+
+    assert len(result["lines"]) == 10
+    assert [line["serial"] for line in result["lines"]] == list(range(1, 11))
+    assert sum(line["quantity"] for line in result["lines"]) == 1515
+    assert result["lines"][-1]["product_name"] == "SYNTHETIC MEDICINE 10"

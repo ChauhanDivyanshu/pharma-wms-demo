@@ -5,12 +5,15 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app.database.rbac_migration import RBAC_SCHEMA_VERSION, apply_rbac_migration
 from app.database.session import Base
-from app.models import DatabaseBackup, Permission, RefreshToken, RbacMigration, Role, User, UserRole
+from app.models import (
+    Batch, DatabaseBackup, Document, GrnCarton, GrnLineItem, Permission, Product,
+    RefreshToken, RbacMigration, Role, SalesDocumentIntake, SalesOrder, User, UserRole,
+)
 from app.models.entities import utcnow
 from app.services.demo_seed import seed_demo
 
@@ -94,6 +97,14 @@ def _run_disposable_reset(tmp_path, monkeypatch, mode: str):
     monkeypatch.setenv("WMS_BACKUP_DIR", str(backup_directory))
     isolated_engine = create_engine(f"sqlite:///{database_path}")
     Base.metadata.create_all(isolated_engine)
+    if mode == "factory":
+        with isolated_engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE carton_label_events ("
+                "id INTEGER PRIMARY KEY, carton_id INTEGER NOT NULL REFERENCES grn_cartons(id), "
+                "event_type VARCHAR(32) NOT NULL, actor VARCHAR(80) NOT NULL, "
+                "details VARCHAR(240) NOT NULL, created_at DATETIME NOT NULL)"
+            )
     isolated_sessions = sessionmaker(bind=isolated_engine, autoflush=False, expire_on_commit=False)
     with isolated_sessions() as db:
         seed_demo(db)
@@ -107,6 +118,56 @@ def _run_disposable_reset(tmp_path, monkeypatch, mode: str):
             expires_at=utcnow() + timedelta(days=1),
         ))
         db.add(RbacMigration(version=RBAC_SCHEMA_VERSION, report_json="{}"))
+        if mode == "factory":
+            product = db.scalar(select(Product))
+            assert product is not None
+            batch = db.scalar(select(Batch).where(Batch.product_id == product.id))
+            assert batch is not None
+            document = Document(invoice_number="RESET-TEST-GRN")
+            db.add(document)
+            db.flush()
+            line = GrnLineItem(
+                document_id=document.id,
+                line_number=1,
+                product_id=product.id,
+                batch_id=batch.id,
+                expected_quantity=1,
+            )
+            db.add(line)
+            db.flush()
+            carton = GrnCarton(
+                document_id=document.id,
+                carton_code="RESET-TEST-CARTON",
+                grn_line_id=line.id,
+            )
+            db.add(carton)
+            db.flush()
+            intake = SalesDocumentIntake(
+                original_filename="challan.pdf",
+                storage_name="reset-test-challan.pdf",
+                content_hash="c" * 64,
+                mime_type="application/pdf",
+                byte_size=10,
+                uploaded_by=admin.id,
+            )
+            db.add(intake)
+            db.flush()
+            order = SalesOrder(
+                order_number="SO-RESET-TEST",
+                customer_name="Reset test customer",
+                source_document_id=intake.id,
+            )
+            db.add(order)
+            db.flush()
+            intake.order_id = order.id
+            db.execute(
+                text(
+                    "INSERT INTO carton_label_events "
+                    "(carton_id, event_type, actor, details, created_at) "
+                    "VALUES (:carton_id, 'PRINTED', 'admin', 'reset dependency test', :created_at)"
+                ),
+                {"carton_id": carton.id, "created_at": utcnow().isoformat()},
+            )
         db.commit()
         original_password_hash = admin.password_hash
 
@@ -158,6 +219,9 @@ def _run_disposable_reset(tmp_path, monkeypatch, mode: str):
             assert batch_count == 0
             assert product_count == 0
             assert database.execute("SELECT COUNT(*) FROM warehouses").fetchone()[0] == 0
+            assert database.execute("SELECT COUNT(*) FROM sales_orders").fetchone()[0] == 0
+            assert database.execute("SELECT COUNT(*) FROM sales_document_intakes").fetchone()[0] == 0
+            assert database.execute("SELECT COUNT(*) FROM carton_label_events").fetchone()[0] == 0
     backup_path = next(backup_directory.glob("*.sqlite"))
     with sqlite3.connect(backup_path) as backup:
         assert backup.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

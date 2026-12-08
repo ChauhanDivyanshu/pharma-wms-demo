@@ -200,8 +200,20 @@ def _customer_for(
 def _validate_draft_inputs(
     db: Session,
     payload: SalesOrderCreate,
-) -> tuple[Customer, dict[int, Product], Warehouse | None]:
-    customer = _customer_for(db, payload.customer_id, payload.customer_name)
+    *,
+    allow_document_party: bool = False,
+) -> tuple[Customer | None, dict[int, Product], Warehouse | None]:
+    if not allow_document_party or payload.customer_id is not None:
+        customer = _customer_for(db, payload.customer_id, payload.customer_name)
+    else:
+        party_name = (payload.customer_name or "").strip()
+        if not party_name:
+            raise HTTPException(422, "A party name is required from the uploaded document")
+        matches = db.scalars(select(Customer).where(
+            Customer.active.is_(True),
+            func.lower(Customer.name) == party_name.casefold(),
+        )).all()
+        customer = matches[0] if len(matches) == 1 else None
     product_ids = {line.product_id for line in payload.lines}
     products = {
         product.id: product
@@ -238,8 +250,11 @@ def _write_draft(
     order: SalesOrder | None = None,
     source_document_id: int | None = None,
     source_type: str | None = None,
+    allow_document_party: bool = False,
 ) -> SalesOrder:
-    customer, products, warehouse = _validate_draft_inputs(db, payload)
+    customer, products, warehouse = _validate_draft_inputs(
+        db, payload, allow_document_party=allow_document_party,
+    )
     actor = _actor(request)
     before = None
     if order is None:
@@ -265,9 +280,9 @@ def _write_draft(
         )
 
     order.document_number = _document_number(payload)
-    order.customer_id = customer.id
-    order.customer_name = customer.name
-    order.customer_address_snapshot = customer.address
+    order.customer_id = customer.id if customer else None
+    order.customer_name = customer.name if customer else (payload.customer_name or "").strip()
+    order.customer_address_snapshot = customer.address if customer else ""
     order.document_date = payload.document_date
     order.warehouse_id = warehouse.id if warehouse else None
     order.allocation_strategy = payload.allocation_strategy
@@ -301,7 +316,7 @@ def _write_draft(
         before=before,
         after={
             "document_number": order.document_number,
-            "customer_id": customer.id,
+            "customer_id": customer.id if customer else None,
             "line_count": len(payload.lines),
         },
         operation_id=f"draft:{order.id}:{order.version}",
@@ -1539,6 +1554,27 @@ def _match_products(db: Session, extraction: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+@router.get("/api/v1/sales/product-matches")
+def sales_product_matches(
+    query: str = Query(min_length=2, max_length=120),
+    db: Session = Depends(get_db),
+):
+    term = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    if len(term) < 2:
+        raise HTTPException(422, "Enter at least two product-name or product-code characters")
+    products = db.scalars(select(Product).where(
+        Product.active.is_(True),
+        or_(
+            Product.name.ilike(f"%{term}%", escape="\\"),
+            Product.code.ilike(f"%{term}%", escape="\\"),
+        ),
+    ).order_by(Product.name, Product.id).limit(20)).all()
+    return [
+        {"id": item.id, "code": item.code, "name": item.name, "pack": item.pack}
+        for item in products
+    ]
+
+
 async def _extract_and_match_delivery_challan(data: bytes, filename: str, db: Session) -> dict[str, Any]:
     try:
         extraction = await run_in_threadpool(extract_delivery_challan, data, filename)
@@ -1698,6 +1734,7 @@ def review_sales_document(
         document_number=payload.document_number or raw_extraction.get("document_number") or None,
         order_number=payload.order_number,
         customer_id=payload.customer_id,
+        customer_name=payload.party_name or raw_extraction.get("party_name") or "",
         document_date=payload.document_date,
         warehouse_id=payload.warehouse_id,
         allocation_strategy=payload.allocation_strategy,
@@ -1717,6 +1754,7 @@ def review_sales_document(
         db, order_payload, request,
         source_document_id=intake.id,
         source_type="OCR",
+        allow_document_party=True,
     )
     intake.order_id = order.id
     intake.status = "REVIEWED"
@@ -1725,6 +1763,7 @@ def review_sales_document(
         "document_number": order.document_number,
         "document_date": payload.document_date,
         "customer_id": payload.customer_id,
+        "party_name": order.customer_name,
         "lines": [line.model_dump(mode="json") for line in payload.lines],
     })
     for supporting in supporting_intakes:

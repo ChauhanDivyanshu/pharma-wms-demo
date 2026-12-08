@@ -282,6 +282,7 @@ _ROUTES = (
     ("POST", r"^/api/v1/sales/orders/\d+/cancel$", "sales.cancel"),
     ("POST", r"^/api/v1/sales/documents/extract$", "sales.ocr"),
     ("POST", r"^/api/v1/sales/documents/\d+/review$", "sales.create"),
+    ("GET", r"^/api/v1/sales/product-matches$", "sales.ocr"),
     ("GET", r"^/api/v1/sales/documents/\d+/file$", "sales.read"),
     ("GET", r"^/api/v1/variances(?:/summary|/export|/\d+)?$", "variances.read"),
     ("PATCH", r"^/api/v1/variances/\d+$", "variances.resolve"),

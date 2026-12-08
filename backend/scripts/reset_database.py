@@ -24,9 +24,9 @@ from app.models import RbacMigration, Role, User
 
 WAREHOUSE_RESET_TABLES = (
     "label_print_events",
+    "carton_label_events",
     "receiving_audit",
     "receiving_variances",
-    "sales_document_intakes",
     "sales_order_events",
     "sales_pick_events",
     "sales_idempotency_records",
@@ -38,12 +38,14 @@ WAREHOUSE_RESET_TABLES = (
     "carton_location_movements",
     "stock_ledger",
     "putaway_tasks",
+    "grn_variances",
     "grn_carton_items",
     "grn_cartons",
     "grn_line_items",
     "documents",
     "sales_order_lines",
     "sales_orders",
+    "sales_document_intakes",
     "rfid_tags",
     "batches",
 )
@@ -122,6 +124,9 @@ def _reset(mode: str, username: str, password: str) -> Path:
     backup_path, checksum = _backup(database_path)
     tables = set(inspect(engine).get_table_names())
     with engine.begin() as connection:
+        if {"sales_document_intakes", "sales_orders"}.issubset(tables):
+            connection.execute(text("UPDATE sales_orders SET source_document_id = NULL"))
+            connection.execute(text("UPDATE sales_document_intakes SET order_id = NULL"))
         for table_name in WAREHOUSE_RESET_TABLES:
             if table_name in tables:
                 connection.execute(text(f'DELETE FROM "{table_name}"'))
