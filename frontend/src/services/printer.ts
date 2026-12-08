@@ -83,6 +83,18 @@ export interface PrinterBridge {
   onStatus(callback: (event: PrintStatusEvent) => void): () => void;
 }
 
+export interface PrinterIpcBridge {
+  getProfile(accessToken: string): Promise<PrinterProfile>;
+  saveProfile(profile: PrinterProfile, accessToken: string): Promise<PrinterProfile>;
+  preview(jobs: PrintLabelJob[], profile: PrinterProfile, accessToken: string): Promise<LabelLayout[]>;
+  checkStatus(accessToken: string): Promise<PrinterStatus>;
+  startService(accessToken: string): Promise<{ ok: boolean; message: string }>;
+  printLabels(request: { requestId: string; jobs: PrintLabelJob[]; profile: PrinterProfile; reprint: boolean }, accessToken: string): Promise<PrintBatchResult>;
+  cancelPrint(accessToken: string): Promise<{ ok: boolean; message: string }>;
+  getHistory(accessToken: string): Promise<PrintBatchResult[]>;
+  onStatus(callback: (event: PrintStatusEvent) => void): () => void;
+}
+
 export const DEFAULT_PRINTER_PROFILE: PrinterProfile = {
   driver: "IDENTIUM_LEGACY_USB", widthMm: 100, heightMm: 25, gapMm: 2,
   printAreaHeightMm: 25, dpi: 203, offsetXMm: 0, offsetYMm: 0,
@@ -96,7 +108,33 @@ export const LABEL_ROLL_PRESETS = [
 
 export const DESKTOP_PRINTER_MESSAGE = "Direct roll printing is available in CareForm WMS Desktop. This browser view can manage warehouse records, but cannot access the USB printer. Open the Electron app to print.";
 
-export function getPrinter(): PrinterBridge | undefined { return window.wmsDesktop?.printer; }
+let cachedIpcBridge: PrinterIpcBridge | undefined;
+let cachedPrinterBridge: PrinterBridge | undefined;
+
+function currentAccessToken(): string {
+  const token = window.sessionStorage.getItem("wms_access_token");
+  if (!token) throw new Error("Sign in again before using the printer.");
+  return token;
+}
+
+export function getPrinter(): PrinterBridge | undefined {
+  const ipc = window.wmsDesktop?.printer;
+  if (!ipc) return undefined;
+  if (ipc === cachedIpcBridge && cachedPrinterBridge) return cachedPrinterBridge;
+  cachedIpcBridge = ipc;
+  cachedPrinterBridge = {
+    getProfile: () => ipc.getProfile(currentAccessToken()),
+    saveProfile: (profile) => ipc.saveProfile(profile, currentAccessToken()),
+    preview: (jobs, profile) => ipc.preview(jobs, profile, currentAccessToken()),
+    checkStatus: () => ipc.checkStatus(currentAccessToken()),
+    startService: () => ipc.startService(currentAccessToken()),
+    printLabels: (request) => ipc.printLabels(request, currentAccessToken()),
+    cancelPrint: () => ipc.cancelPrint(currentAccessToken()),
+    getHistory: () => ipc.getHistory(currentAccessToken()),
+    onStatus: (callback) => ipc.onStatus(callback),
+  };
+  return cachedPrinterBridge;
+}
 
 export function printerError(error: unknown): string {
   return error instanceof Error ? error.message : "The printer operation failed.";

@@ -193,3 +193,99 @@ __pycache__/
 /pharma-wms-source.zip
 /pharma-wms-restructured.zip
 /pharma-wms-rfid-roll-update.zip
+# ==========================================
+# Python
+# ==========================================
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# ==========================================
+# Environment and secrets
+# ==========================================
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# ==========================================
+# Database and runtime data
+# ==========================================
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+/backend/data/
+/backend/logs/
+backups/
+uploads/
+outbound_uploads/
+
+# ==========================================
+# Node.js and frontend
+# ==========================================
+node_modules/
+dist/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# ==========================================
+# Electron build outputs
+# ==========================================
+/desktop/build/
+/desktop/release/
+/desktop/release-frontend/
+win-unpacked/
+*.blockmap
+
+# ==========================================
+# Confidential documents
+# ==========================================
+A PACKING SLIP.pdf
+A CHALLAN.pdf
+/SS/
+/test-documents/
+
+# ==========================================
+# Generated archives and installers
+# ==========================================
+*.zip
+*.exe
+*.dll
+
+# ==========================================
+# Authorized printer vendor runtime
+# ==========================================
+!/desktop/printer-service/ZMPrintService/ZMPrintService.exe
+!/desktop/printer-service/ZMPrintService/ZMPCL.dll
+
+# ==========================================
+# Application icon
+# ==========================================
+!/desktop/assets/app.ico
+
+# ==========================================
+# Development runtime
+# ==========================================
+.ts upgrader/
+.tsupgrader/
+*.log
+/scripts/.demo-processes.json
+
+# ==========================================
+# Operating system
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini

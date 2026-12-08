@@ -1,17 +1,24 @@
 import json
 import asyncio
+import re
 import pytest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from fastapi.testclient import TestClient
 import fitz
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database.session import Base, get_db
 from app.core.security import hash_password
+from app.core.permission_catalogue import permission_for_route
+from app.core.rbac import bootstrap_rbac, permissions_for_role
 from app.main import app, seed_demo
-from app.models import Batch, Document, GrnLineItem, ReceivingAudit, Role, User
+from app.models import (
+    AuditLog, Batch, Document, GrnLineItem, Permission, ReceivingAudit,
+    Role, RoleNavigation, RolePermission, User,
+)
 from app.services.ocr_service import extract_invoice
 
 TEST_ADMIN_PASSWORD = "TestOnly-Admin-Password-2026"
@@ -83,6 +90,99 @@ def _complete_line_grn(client, document_id, release=False):
             batch = next(b for b in batches if b["batch_number"] == line["batch"])
             released = client.patch(f"/api/v1/batches/{batch['id']}", json={"quality_status": "RELEASED"})
             assert released.status_code == 200, released.text
+
+
+def test_health_exposes_public_safe_readiness_contract(client):
+    response = client.get(
+        "/api/v1/health",
+        headers={"Authorization": "Bearer invalid-token"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "careform-wms",
+        "ok": True,
+        "status": "healthy",
+        "database": "connected",
+    }
+
+
+def test_health_returns_service_unavailable_when_database_probe_fails(client):
+    original_override = app.dependency_overrides[get_db]
+
+    class UnavailableSession:
+        def execute(self, _query):
+            raise SQLAlchemyError("sensitive connection detail")
+
+    def unavailable_db():
+        yield UnavailableSession()
+
+    app.dependency_overrides[get_db] = unavailable_db
+    try:
+        response = client.get("/api/v1/health")
+    finally:
+        app.dependency_overrides[get_db] = original_override
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "service": "careform-wms",
+        "ok": False,
+        "status": "not_ready",
+        "database": "unavailable",
+    }
+    assert "sensitive connection detail" not in response.text
+
+
+def test_activity_log_date_filters_accept_empty_values_and_use_kolkata_days(client):
+    with app.state.session_factory() as db:
+        rows = [
+            ("before-start", datetime(2026, 6, 9, 18, 29, 59, tzinfo=timezone.utc)),
+            ("at-start", datetime(2026, 6, 9, 18, 30, tzinfo=timezone.utc)),
+            ("before-end", datetime(2026, 6, 10, 18, 29, 59, tzinfo=timezone.utc)),
+            ("at-end", datetime(2026, 6, 10, 18, 30, tzinfo=timezone.utc)),
+        ]
+        db.add_all([
+            AuditLog(
+                actor_name="date-test",
+                action="date-test",
+                module="date-test",
+                description=f"activity-date-boundary-{name}",
+                created_at=timestamp,
+            )
+            for name, timestamp in rows
+        ])
+        db.commit()
+
+    url = "/api/v1/admin/activity-logs"
+    assert client.get(url).status_code == 200
+    assert client.get(url, params={"from_date": "", "to_date": ""}).status_code == 200
+
+    filtered = client.get(url, params={
+        "from_date": "2026-06-10",
+        "to_date": "2026-06-10",
+        "search": "activity-date-boundary",
+    })
+    assert filtered.status_code == 200, filtered.text
+    descriptions = {entry["description"] for entry in filtered.json()["items"]}
+    assert descriptions == {
+        "activity-date-boundary-at-start",
+        "activity-date-boundary-before-end",
+    }
+
+    one_sided = client.get(url, params={
+        "from_date": "2026-06-10",
+        "search": "activity-date-boundary",
+    })
+    assert one_sided.status_code == 200, one_sided.text
+    assert "activity-date-boundary-at-end" in {
+        entry["description"] for entry in one_sided.json()["items"]
+    }
+
+    assert client.get(url, params={"from_date": "not-a-date"}).status_code == 422
+    assert client.get(url, params={
+        "from_date": "2026-06-11",
+        "to_date": "2026-06-10",
+    }).status_code == 422
+
 
 def test_demo_credentials_are_only_disclosed_for_matching_local_demo_admin(client, monkeypatch):
     monkeypatch.setenv("WMS_ENV", "development")
@@ -1025,3 +1125,425 @@ def test_grn_history_exposes_legacy_label_events_as_historical_only(client):
     assert event["action"] == "legacy.carton_label_event"
     assert event["after"]["event_type"] == "PHYSICAL_PRINT_CONFIRMED"
     assert "evidence_source" not in event
+
+
+def test_rbac_routes_are_fail_closed_and_password_change_revokes_session(client):
+    role_response = client.post("/api/v1/admin/roles", json={
+        "code": "limited_dashboard",
+        "display_name": "Limited Dashboard",
+        "permission_codes": ["dashboard.read", "inventory.read"],
+        "visible_modules": ["dashboard"],
+    })
+    assert role_response.status_code == 201, role_response.text
+    role_id = role_response.json()["id"]
+    permission_update = client.put(
+        f"/api/v1/admin/roles/{role_id}/permissions",
+        json={"permission_codes": ["dashboard.read", "inventory.read"]},
+    )
+    assert permission_update.status_code == 200, permission_update.text
+    persisted_role = next(
+        role for role in client.get("/api/v1/admin/roles").json()["items"]
+        if role["id"] == role_id
+    )
+    assert set(persisted_role["permission_codes"]) == {"dashboard.read", "inventory.read"}
+
+    user_response = client.post("/api/v1/admin/users", json={
+        "full_name": "Limited Operator",
+        "username": "limited.operator",
+        "password": "Limited-Operator-Password-2026",
+        "role_ids": [role_id],
+        "must_change_password": True,
+    })
+    assert user_response.status_code == 201, user_response.text
+    listed_user = next(
+        user for user in client.get("/api/v1/admin/users", params={"search": "limited.operator"}).json()["items"]
+        if user["id"] == user_response.json()["id"]
+    )
+    assert [role["id"] for role in listed_user["roles"]] == [role_id]
+
+    login = client.post("/api/v1/auth/login", json={
+        "username": "limited.operator",
+        "password": "Limited-Operator-Password-2026",
+    })
+    assert login.status_code == 200
+    token = login.json()["access_token"]
+    client.headers["Authorization"] = f"Bearer {token}"
+
+    current_user = client.get("/api/v1/auth/me")
+    assert current_user.status_code == 200
+    assert current_user.json()["permissions"] == ["dashboard.read", "inventory.read"]
+    assert current_user.json()["navigation"]["dashboard"] is True
+    assert current_user.json()["navigation"]["admin-users"] is False
+    assert client.get("/api/v1/dashboard/summary").status_code == 403
+    assert client.get("/api/v1/not-a-registered-route").status_code == 403
+
+    changed = client.post("/api/v1/auth/change-password", json={
+        "current_password": "Limited-Operator-Password-2026",
+        "new_password": "Limited-Operator-Password-2027",
+    })
+    assert changed.status_code == 200
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+    renewed = client.post("/api/v1/auth/login", json={
+        "username": "limited.operator",
+        "password": "Limited-Operator-Password-2027",
+    })
+    assert renewed.status_code == 200
+    client.headers["Authorization"] = f"Bearer {renewed.json()['access_token']}"
+    assert client.get("/api/v1/dashboard/summary").status_code == 200
+    assert client.get("/api/v1/admin/users").status_code == 403
+    assert client.post("/api/v1/products", json={"name": "Unauthorized"}).status_code == 403
+
+
+def test_reports_navigation_is_available_for_domain_report_readers(client):
+    role_response = client.post("/api/v1/admin/roles", json={
+        "code": "sales_report_reader",
+        "display_name": "Sales Report Reader",
+        "permission_codes": ["sales.read"],
+        "visible_modules": ["reports"],
+    })
+    assert role_response.status_code == 201, role_response.text
+    user_response = client.post("/api/v1/admin/users", json={
+        "full_name": "Sales Report Reader",
+        "username": "sales.report.reader",
+        "password": "Sales-Report-Reader-2026",
+        "role_ids": [role_response.json()["id"]],
+        "must_change_password": False,
+    })
+    assert user_response.status_code == 201, user_response.text
+
+    login = client.post("/api/v1/auth/login", json={
+        "username": "sales.report.reader",
+        "password": "Sales-Report-Reader-2026",
+    })
+    assert login.status_code == 200
+    client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+
+    current_user = client.get("/api/v1/auth/me")
+    assert current_user.status_code == 200
+    assert current_user.json()["navigation"]["reports"] is True
+    assert client.get("/api/v1/reports/dispatches").status_code == 200
+    assert client.get("/api/v1/reports/inventory").status_code == 403
+
+
+def test_last_active_super_admin_cannot_be_archived(client):
+    roles = client.get("/api/v1/admin/roles").json()["items"]
+    super_role_id = next(role["id"] for role in roles if role["code"] == "super_admin")
+    created = client.post("/api/v1/admin/users", json={
+        "full_name": "Second Administrator",
+        "username": "second.admin",
+        "password": "Second-Administrator-Password-2026",
+        "role_ids": [super_role_id],
+        "must_change_password": False,
+    })
+    assert created.status_code == 201, created.text
+    assert client.post(f"/api/v1/admin/users/{created.json()['id']}/deactivate").status_code == 200
+    assert client.delete(f"/api/v1/admin/users/{created.json()['id']}").status_code == 409
+
+
+def test_every_registered_api_route_has_an_explicit_permission_policy():
+    public = {
+        ("GET", "/api/v1/health"),
+        ("POST", "/api/v1/auth/login"),
+        ("POST", "/api/v1/auth/refresh"),
+        ("GET", "/api/v1/auth/demo-accounts"),
+    }
+    unmapped = []
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith("/api/v1/"):
+            continue
+        concrete_path = re.sub(r"\{[^}]+\}", "1", path)
+        for method in getattr(route, "methods", set()):
+            if (method, concrete_path) in public:
+                continue
+            if permission_for_route(concrete_path, method) is None:
+                unmapped.append(f"{method} {path}")
+    assert unmapped == []
+
+
+def test_database_reports_filter_and_paginate_stock_and_escape_csv_formulas(client):
+    from app.models import Product
+
+    with app.state.session_factory() as db:
+        product = Product(
+            code="REPORT-LOW-01",
+            name="  =HYPERLINK(\"https://example.invalid\",\"unsafe\")",
+            unit="pack",
+            minimum_stock=8,
+            reorder_level=5,
+        )
+        db.add(product)
+        db.flush()
+        db.add(Batch(
+            product_id=product.id,
+            batch_number="REPORT-BATCH-01",
+            expiry_date=date(2027, 1, 15),
+            quantity=3,
+            quality_status="RELEASED",
+        ))
+        db.commit()
+        product_id = product.id
+
+    inventory = client.get("/api/v1/reports/inventory", params={
+        "product_id": product_id, "page": 1, "page_size": 1,
+    })
+    assert inventory.status_code == 200, inventory.text
+    assert inventory.json()["total"] == 1
+    assert inventory.json()["items"][0]["on_hand_quantity"] == 3
+
+    low_stock = client.get("/api/v1/reports/low-stock", params={"product_id": product_id})
+    assert low_stock.status_code == 200, low_stock.text
+    assert low_stock.json()["items"] == [{
+        "product_id": product_id,
+        "product_code": "REPORT-LOW-01",
+        "product_name": '  =HYPERLINK("https://example.invalid","unsafe")',
+        "unit": "pack",
+        "minimum_stock": 8,
+        "reorder_level": 5,
+        "reorder_threshold": 5,
+        "on_hand_quantity": 3,
+    }]
+
+    expiry = client.get("/api/v1/reports/expiry", params={
+        "date_from": "2027-01-01", "date_to": "2027-01-31", "product_id": product_id,
+    })
+    assert expiry.status_code == 200, expiry.text
+    assert expiry.json()["items"][0]["expiry_date"] == "2027-01-15"
+    assert client.get("/api/v1/reports/expiry", params={
+        "date_from": "2027-02-01", "date_to": "2027-01-01",
+    }).status_code == 422
+    assert client.get("/api/v1/reports/inventory", params={"page_size": 201}).status_code == 422
+
+    exported = client.get("/api/v1/reports/inventory", params={
+        "product_id": product_id, "format": "csv",
+    })
+    assert exported.status_code == 200
+    assert exported.headers["content-type"].startswith("text/csv")
+    assert "'  =HYPERLINK" in exported.text
+    assert "\n  =HYPERLINK" not in exported.text
+    assert exported.headers["x-total-count"] == "1"
+
+
+def test_database_reports_read_supported_operational_records_and_explain_gaps(client):
+    from sqlalchemy import select
+
+    from app.models import (
+        CartonLocationMovement,
+        DispatchRecord,
+        Document,
+        GrnCarton,
+        GrnLineItem,
+        LabelPrintEvent,
+        LedgerMovement,
+        LocationMovement,
+        Product,
+        ReceivingVariance,
+        RfidTag,
+        SalesOrder,
+        SalesOrderLine,
+        WarehouseLocation,
+    )
+
+    with app.state.session_factory() as db:
+        product = Product(code="REPORT-DATA-01", name="Report Data Product")
+        db.add(product)
+        db.flush()
+        batch = Batch(
+            product_id=product.id,
+            batch_number="REPORT-DATA-BATCH",
+            expiry_date=date(2028, 1, 1),
+            quantity=12,
+        )
+        document = Document(
+            document_type="PURCHASE_INVOICE",
+            invoice_number="REPORT-INV-01",
+            invoice_date="2026-01-02",
+            party_name="Report Supplier",
+            total_paise=4200,
+            expected_cartons=3,
+            status="RECEIVED",
+        )
+        db.add_all([batch, document])
+        db.flush()
+        carton = GrnCarton(document_id=document.id, carton_code="REPORT-CARTON-MOVE")
+        db.add(carton)
+        db.flush()
+        destination = db.scalar(select(WarehouseLocation).order_by(WarehouseLocation.id))
+        line = GrnLineItem(
+            document_id=document.id,
+            line_number=1,
+            product_id=product.id,
+            batch_id=batch.id,
+            expected_quantity=9,
+            verified_quantity=7,
+            verified_by="report-test",
+        )
+        db.add(line)
+        db.flush()
+        order = SalesOrder(
+            order_number="REPORT-ORDER-01",
+            document_number="REPORT-CHALLAN-01",
+            customer_name="Report Customer",
+            status="DISPATCHED",
+        )
+        db.add(order)
+        db.flush()
+        db.add_all([
+            SalesOrderLine(order_id=order.id, product_id=product.id, quantity=6),
+            DispatchRecord(
+                order_id=order.id,
+                dispatch_number="REPORT-DISPATCH-01",
+                status="DISPATCHED",
+                dispatched_by="report-test",
+            ),
+            LedgerMovement(
+                transaction_id="REPORT-TXN-01",
+                product_id=product.id,
+                batch_id=batch.id,
+                quantity=12,
+                movement_type="OPENING_BALANCE",
+            ),
+            LocationMovement(
+                batch_id=batch.id,
+                quantity=12,
+                movement_type="REPORT_IMPORT",
+                reference="REPORT-LOC-01",
+            ),
+            CartonLocationMovement(
+                carton_id=carton.id,
+                to_location_id=destination.id,
+                reason="REPORT-CARTON-MOVE-REASON",
+                created_by="report-test",
+            ),
+            ReceivingVariance(
+                identity_key="report-variance-01",
+                document_id=document.id,
+                grn_line_id=line.id,
+                expected_quantity=9,
+                actual_quantity=7,
+                variance_quantity=-2,
+                variance_type="SHORTAGE",
+                verified_by="report-test",
+            ),
+            RfidTag(
+                epc="REPORT-EPC-0001",
+                product_id=product.id,
+                batch_id=batch.id,
+                carton_code="REPORT-CARTON-01",
+                status="GENERATED",
+            ),
+            LabelPrintEvent(
+                job_id="REPORT-LABEL-01",
+                status="FAILED",
+                operator="report-test",
+                detail="Printer unavailable",
+                rfid_encoding_requested=True,
+            ),
+        ])
+        db.commit()
+
+    inward = client.get("/api/v1/reports/inward", params={"q": "REPORT-INV-01"})
+    assert inward.status_code == 200, inward.text
+    assert inward.json()["items"][0]["expected_quantity"] == 9
+    assert inward.json()["items"][0]["verified_quantity"] == 7
+
+    dispatches = client.get("/api/v1/reports/dispatches", params={"q": "REPORT-ORDER-01"})
+    assert dispatches.status_code == 200, dispatches.text
+    assert dispatches.json()["items"][0]["dispatch_number"] == "REPORT-DISPATCH-01"
+    assert dispatches.json()["items"][0]["ordered_quantity"] == 6
+
+    stock_moves = client.get("/api/v1/reports/stock-movements", params={
+        "movement_type": "OPENING_BALANCE",
+    })
+    assert stock_moves.status_code == 200, stock_moves.text
+    assert any(item["transaction_id"] == "REPORT-TXN-01" for item in stock_moves.json()["items"])
+
+    location_moves = client.get("/api/v1/reports/location-movements", params={"q": "REPORT-LOC-01"})
+    assert location_moves.status_code == 200, location_moves.text
+    assert location_moves.json()["items"][0]["reference"] == "REPORT-LOC-01"
+
+    carton_moves = client.get("/api/v1/reports/carton-movements", params={
+        "q": "REPORT-CARTON-MOVE-REASON",
+    })
+    assert carton_moves.status_code == 200, carton_moves.text
+    assert carton_moves.json()["items"][0]["carton_code"] == "REPORT-CARTON-MOVE"
+
+    variances = client.get("/api/v1/reports/variances", params={
+        "variance_type": "SHORTAGE", "status": "OPEN", "q": "REPORT-INV-01",
+    })
+    assert variances.status_code == 200, variances.text
+    assert variances.json()["items"][0]["variance_quantity"] == -2
+
+    tags = client.get("/api/v1/reports/rfid-tags", params={"q": "REPORT-EPC-0001"})
+    assert tags.status_code == 200, tags.text
+    assert tags.json()["items"][0]["epc"] == "REPORT-EPC-0001"
+
+    labels = client.get("/api/v1/reports/label-prints", params={"status": "FAILED"})
+    assert labels.status_code == 200, labels.text
+    assert any(item["job_id"] == "REPORT-LABEL-01" for item in labels.json()["items"])
+
+    capabilities = client.get("/api/v1/reports/capabilities")
+    assert capabilities.status_code == 200, capabilities.text
+    assert "sales_revenue_and_margin" in capabilities.json()["unsupported_metrics"]
+    assert "live_rfid_reads" in capabilities.json()["unsupported_metrics"]
+
+
+def test_report_routes_have_explicit_domain_read_permissions():
+    expected = {
+        "/api/v1/reports/capabilities": "inventory.read",
+        "/api/v1/reports/inventory": "inventory.read",
+        "/api/v1/reports/expiry": "inventory.read",
+        "/api/v1/reports/low-stock": "inventory.read",
+        "/api/v1/reports/inward": "grn.read",
+        "/api/v1/reports/dispatches": "sales.read",
+        "/api/v1/reports/stock-movements": "inventory.read",
+        "/api/v1/reports/location-movements": "storage.read",
+        "/api/v1/reports/carton-movements": "storage.read",
+        "/api/v1/reports/variances": "variances.read",
+        "/api/v1/reports/rfid-tags": "rfid.read",
+        "/api/v1/reports/label-prints": "printer.read",
+    }
+    assert {
+        path: permission_for_route(path, "GET")
+        for path in expected
+    } == expected
+
+
+def test_super_admin_bootstrap_restores_all_permissions_and_navigation(client):
+    with app.state.session_factory() as db:
+        role = db.scalar(select(Role).where(Role.code == "super_admin"))
+        assert role is not None
+        permission_link = db.scalar(
+            select(RolePermission).where(RolePermission.role_id == role.id).limit(1)
+        )
+        navigation = db.scalar(
+            select(RoleNavigation).where(RoleNavigation.role_id == role.id).limit(1)
+        )
+        assert permission_link is not None
+        assert navigation is not None
+        db.delete(permission_link)
+        navigation.sidebar_visible = False
+        db.commit()
+
+        bootstrap_rbac(db)
+        db.commit()
+
+        active_codes = set(db.scalars(
+            select(Permission.code).where(Permission.is_active.is_(True))
+        ).all())
+        assert permissions_for_role(db, role.id) == active_codes
+        assert all(
+            row.sidebar_visible
+            for row in db.scalars(
+                select(RoleNavigation).where(RoleNavigation.role_id == role.id)
+            ).all()
+        )
+
+    super_admin = next(
+        role for role in client.get("/api/v1/admin/roles").json()["items"]
+        if role["code"] == "super_admin"
+    )
+    assert set(super_admin["permission_codes"]) == active_codes
+    assert all(super_admin["navigation"].values())
+    assert client.get("/api/v1/reports/inventory").status_code == 200

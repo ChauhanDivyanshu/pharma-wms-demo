@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from "react";
+import { useCurrentPermissions } from "../../contexts/PermissionContext";
 import { PrinterProfileForm } from "./PrinterProfileForm";
 import { DEFAULT_PRINTER_PROFILE, DESKTOP_PRINTER_MESSAGE, getPrinter, printerError, type LabelLayout, type PrintBatchResult, type PrintLabelJob, type PrinterProfile, type PrintStatusEvent } from "../../services/printer";
 
 interface Props {
   jobs: PrintLabelJob[];
   onClose: () => void;
-  onSubmitted?: (request: { requestId: string; jobs: PrintLabelJob[] }) => Promise<void> | void;
+  onSubmitted?: (request: { requestId: string; jobs: PrintLabelJob[]; rfidEncodingRequested: boolean; reprintRequested: boolean }) => Promise<void> | void;
   onResult?: (result: PrintBatchResult) => Promise<void> | void;
 }
 
 export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props) {
   const printer = getPrinter();
+  const permissions = useCurrentPermissions();
+  const canConfigure = permissions.includes("printer.configure");
   const [profile, setProfile] = useState<PrinterProfile>({ ...DEFAULT_PRINTER_PROFILE });
   const [ready, setReady] = useState(false);
   const [layout, setLayout] = useState<LabelLayout | null>(null);
@@ -22,6 +25,12 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
   const [result, setResult] = useState<PrintBatchResult | null>(null);
   const [events, setEvents] = useState<Record<string, PrintStatusEvent>>({});
   const requestId = useRef("");
+  const canReadPrinter = ["printer.read", "grn.print_qr", "rfid.print"]
+    .some((permission) => permissions.includes(permission));
+  const canPrintLabels = jobs.length > 0 && jobs.every((job) =>
+    permissions.includes(job.id.startsWith("carton-") ? "grn.print_qr" : "rfid.print"),
+  ) && (profile.rollType !== "RFID" || permissions.includes("rfid.encode"))
+    && (!reprint || permissions.includes("rfid.reprint"));
 
   useEffect(() => {
     let active = true;
@@ -61,10 +70,15 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
     let auditStarted = false;
     let hardwareRequested = false;
     try {
-      const saved = await printer.saveProfile(profile);
+      const saved = canConfigure ? await printer.saveProfile(profile) : await printer.getProfile();
       if (onSubmitted) {
         auditStarted = true;
-        await onSubmitted({ requestId: requestId.current, jobs });
+        await onSubmitted({
+          requestId: requestId.current,
+          jobs,
+          rfidEncodingRequested: profile.rollType === "RFID",
+          reprintRequested: reprint,
+        });
       }
       hardwareRequested = true;
       const printed = await printer.printLabels({ requestId: requestId.current, jobs, profile: saved, reprint });
@@ -98,9 +112,9 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
     <header className="printer-modal-header"><div><div className="eyebrow">IDENTIUM RFID / BARCODE ROLL PRINTER</div><h2 id="label-print-title">Print {jobs.length === 1 ? "carton label" : `${jobs.length} labels`}</h2></div><button type="button" className="button light" onClick={onClose} disabled={printing}>Close</button></header>
     {!printer && <div className="printer-note warning" role="status">{DESKTOP_PRINTER_MESSAGE}</div>}
     <div className="printer-modal-columns"><div>
-      <PrinterProfileForm value={profile} onChange={setProfile} disabled={printing || !ready}/>
-      <div className="printer-actions"><button className="button secondary" disabled={!printer || working || printing} onClick={() => void check(true)}>Start printer service</button><button className="button secondary" disabled={!printer || working || printing} onClick={() => void check()}>Check USB connection</button></div>
-      <label className="printer-checkbox"><input type="checkbox" checked={reprint} disabled={printing} onChange={(event) => setReprint(event.target.checked)}/><span>Reprint / retry: I checked the previous label and its RFID tag. Reuse the same carton identity; avoid leaving duplicate encoded tags in use.</span></label>
+      <PrinterProfileForm value={profile} onChange={setProfile} disabled={printing || !ready || !canConfigure}/>
+      <div className="printer-actions"><button className="button secondary" disabled={!printer || working || printing || !canConfigure} onClick={() => void check(true)}>Start printer service</button><button className="button secondary" disabled={!printer || working || printing || !canReadPrinter} onClick={() => void check()}>Check USB connection</button></div>
+      <label className="printer-checkbox"><input type="checkbox" checked={reprint} disabled={printing || !permissions.includes("rfid.reprint")} onChange={(event) => setReprint(event.target.checked)}/><span>Reprint / retry: I checked the previous label and its RFID tag. Reuse the same carton identity; avoid leaving duplicate encoded tags in use.</span></label>
     </div><div>
       <div className="printer-label-preview">
         {layout ? <svg viewBox={`0 0 ${layout.widthDots} ${layout.heightDots}`} role="img" aria-label="Label position preview; the square reserves the machine-generated QR and is not itself scannable">
@@ -119,6 +133,7 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
       })}</ul>
     </div></div>
     {message && <div className="notice" role="status">{message}</div>}
-    <div className="printer-actions"><button type="button" className="button primary" disabled={!printer || !layout || !!layoutError || !ready || working || printing || !jobs.length} onClick={() => void print()}>{printing ? "Printing…" : reprint ? "Reprint on roll printer" : "Print on roll printer"}</button>{printing && <button type="button" className="button secondary" onClick={() => void printer?.cancelPrint().then((response) => setMessage(response.message)).catch((error) => setMessage(printerError(error)))}>Stop remaining labels</button>}</div>
+    {!canPrintLabels && <div className="notice" role="status">Your role does not have all permissions required for this label, the selected roll mode, or reprint.</div>}
+    <div className="printer-actions"><button type="button" className="button primary" disabled={!printer || !layout || !!layoutError || !ready || working || printing || !canPrintLabels} onClick={() => void print()}>{printing ? "Printing…" : reprint ? "Reprint on roll printer" : "Print on roll printer"}</button>{printing && <button type="button" className="button secondary" disabled={!canReadPrinter} onClick={() => void printer?.cancelPrint().then((response) => setMessage(response.message)).catch((error) => setMessage(printerError(error)))}>Stop remaining labels</button>}</div>
   </section></div>;
 }

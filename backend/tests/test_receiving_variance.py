@@ -292,6 +292,97 @@ def test_variance_permissions_and_report_export(client):
     assert client.patch(f"/api/v1/variances/{report.json()['items'][0]['id']}", json={"status": "RESOLVED", "remarks": "Not authorized"}).status_code == 403
 
 
+def test_carton_label_printing_and_rfid_encoding_have_separate_permissions(client):
+    _, grn = new_grn(client)
+    carton = grn["cartons"][0]
+    verify(client, grn, carton, 24)
+    label = client.get(f"/api/v1/storage/cartons/{carton['id']}/label").json()
+
+    role = client.post("/api/v1/admin/roles", json={
+        "code": "qr_only_receiver",
+        "display_name": "QR-only Receiver",
+        "permission_codes": ["grn.read", "grn.print_qr"],
+        "visible_modules": ["grn"],
+    })
+    assert role.status_code == 201, role.text
+    user = client.post("/api/v1/admin/users", json={
+        "full_name": "QR-only Operator",
+        "username": "qr.only",
+        "password": "Qr-Only-Operator-Password-2026",
+        "role_ids": [role.json()["id"]],
+        "must_change_password": False,
+    })
+    assert user.status_code == 201, user.text
+    login = client.post("/api/v1/auth/login", json={
+        "username": "qr.only",
+        "password": "Qr-Only-Operator-Password-2026",
+    })
+    assert login.status_code == 200
+    client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+    event_url = f"/api/v1/storage/cartons/{carton['id']}/print-events"
+    base = {
+        "job_id": "qr-only-print",
+        "status": "SUBMITTED",
+        "expected_version": label["label_version"],
+    }
+    encoded = client.post(event_url, json={**base, "rfid_encoding_requested": True})
+    assert encoded.status_code == 403
+    plain = client.post(event_url, json={**base, "rfid_encoding_requested": False})
+    assert plain.status_code == 200
+    request_id = "request-qr-only"
+    job_id = f"{request_id}:carton-{carton['id']}"
+    authorized_job = {
+        "id": f"carton-{carton['id']}",
+        "labelVersion": label["label_version"],
+        "qrData": label["qr_payload"],
+        "epc": label["epc"],
+        "productName": label["product_name"],
+        "batchNumber": label["batch_number"],
+        "expiryDate": label["expiry_date"],
+        "quantity": label["actual_quantity"],
+        "unit": label["unit"],
+        "cartonCode": label["carton_code"],
+        "grnNumber": label["grn_number"],
+        "section": label["storage_section"],
+    }
+    submitted = client.post(event_url, json={
+        "job_id": job_id,
+        "status": "SUBMITTED",
+        "expected_version": label["label_version"],
+        "rfid_encoding_requested": False,
+        "reprint_requested": False,
+    })
+    assert submitted.status_code == 200
+    authorization = client.post("/api/v1/printer/authorize", json={
+        "request_id": request_id,
+        "job": authorized_job,
+        "roll_type": "PLAIN",
+        "reprint_requested": False,
+    })
+    assert authorization.status_code == 200, authorization.text
+    assert authorization.json()["authorized"] is True
+    assert authorization.json()["label_version"] == label["label_version"]
+    denied_encoding = client.post("/api/v1/printer/authorize", json={
+        "request_id": request_id,
+        "job": authorized_job,
+        "roll_type": "RFID",
+        "reprint_requested": False,
+    })
+    assert denied_encoding.status_code == 403
+    stale_job = {**authorized_job, "quantity": authorized_job["quantity"] + 1}
+    stale = client.post("/api/v1/printer/authorize", json={
+        "request_id": request_id,
+        "job": stale_job,
+        "roll_type": "PLAIN",
+        "reprint_requested": False,
+    })
+    assert stale.status_code == 409
+    reprint = client.post(event_url, json={
+        **base, "job_id": "qr-reprint", "reprint_requested": True,
+    })
+    assert reprint.status_code == 403
+
+
 def test_stale_print_snapshot_is_rejected_but_final_printer_evidence_survives_corrections(client):
     _, grn = new_grn(client)
     carton = grn["cartons"][0]

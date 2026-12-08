@@ -1,30 +1,36 @@
-import { AlertTriangle, BarChart3, Building2, ClipboardCheck, ClipboardList, FileScan, KeyRound, LayoutDashboard, Package, PackageSearch, Printer, Radio, Settings, ShoppingCart, Truck, Warehouse } from "lucide-react";
+import { AlertTriangle, BarChart3, Building2, ClipboardCheck, ClipboardList, Database, FileScan, KeyRound, LayoutDashboard, Package, PackageSearch, Printer, Radio, Settings, ShieldCheck, ShoppingCart, Truck, Users, Warehouse, Activity, Server } from "lucide-react";
 
 import type { View } from "../types/navigation";
-export const navigation: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { id: "master", label: "Warehouses & products", icon: Building2 },
-  { id: "batches", label: "Batches & stock", icon: PackageSearch },
-  { id: "purchasing", label: "Purchase orders", icon: ShoppingCart },
-  { id: "inward", label: "Invoice OCR & GRN", icon: FileScan },
-  { id: "grn", label: "GRN history", icon: Truck },
-  { id: "outbound", label: "Sales & dispatch", icon: ShoppingCart },
-  { id: "inventory", label: "Product inventory", icon: Package },
-  { id: "storage", label: "A–Z storage & putaway", icon: Warehouse },
-  { id: "rfid", label: "RFID & QR tags", icon: Radio },
-  { id: "printer", label: "Roll printer settings", icon: Printer },
-  { id: "variance", label: "Variance & Reports", icon: AlertTriangle },
-  { id: "quality", label: "Returns & quality", icon: ClipboardCheck },
-  { id: "reports", label: "Reports", icon: BarChart3 },
-  { id: "ledger", label: "Stock ledger", icon: ClipboardList },
+export const navigation: { id: View; label: string; icon: typeof LayoutDashboard; permissionKey?: string }[] = [
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, permissionKey: "dashboard" },
+  { id: "master", label: "Warehouses & products", icon: Building2, permissionKey: "master" },
+  { id: "batches", label: "Batches & stock", icon: PackageSearch, permissionKey: "batches" },
+  { id: "inward", label: "Invoice OCR & GRN", icon: FileScan, permissionKey: "inward" },
+  { id: "grn", label: "GRN history", icon: Truck, permissionKey: "grn" },
+  { id: "outbound", label: "Sales & dispatch", icon: ShoppingCart, permissionKey: "outbound" },
+  { id: "inventory", label: "Product inventory", icon: Package, permissionKey: "inventory" },
+  { id: "storage", label: "A–Z storage & putaway", icon: Warehouse, permissionKey: "storage" },
+  { id: "rfid", label: "RFID & QR tags", icon: Radio, permissionKey: "rfid" },
+  { id: "printer", label: "Roll Printer Settings", icon: Printer, permissionKey: "printer" },
+  { id: "variance", label: "Variance & Reports", icon: AlertTriangle, permissionKey: "variance" },
+  { id: "quality", label: "Returns & quality", icon: ClipboardCheck, permissionKey: "quality" },
+  { id: "reports", label: "Reports", icon: BarChart3, permissionKey: "reports" },
+  { id: "ledger", label: "Stock ledger", icon: ClipboardList, permissionKey: "ledger" },
+  { id: "adminUsers", label: "Users", icon: Users, permissionKey: "admin-users" },
+  { id: "adminRoles", label: "Roles & Permissions", icon: ShieldCheck, permissionKey: "admin-roles" },
+  { id: "adminActivity", label: "Activity Logs", icon: Activity, permissionKey: "admin-activity" },
+  { id: "adminSystem", label: "System Monitoring", icon: Server, permissionKey: "admin-system" },
+  { id: "adminDatabase", label: "Database Management", icon: Database, permissionKey: "admin-database" },
   { id: "settings", label: "API connection", icon: Settings },
   { id: "account", label: "My account", icon: KeyRound },
 ];
 export const viewPaths: Record<View,string> = {
   dashboard:"/", inventory:"/inventory", inward:"/inward", grn:"/grn", rfid:"/rfid",
   ledger:"/ledger", outbound:"/outbound", master:"/master", account:"/account",
-  batches:"/batches", purchasing:"/purchasing", quality:"/quality", reports:"/reports", settings:"/settings",
+  batches:"/batches", quality:"/quality", reports:"/reports", settings:"/settings",
   storage:"/storage", variance:"/variance-reports", printer:"/printer-settings",
+  adminUsers:"/admin/users", adminRoles:"/admin/roles", adminActivity:"/admin/activity-logs",
+  adminSystem:"/admin/system", adminDatabase:"/admin/database",
 };
 
 export function storageSectionFromPath(pathname: string): string | null {

@@ -60,7 +60,14 @@ export async function saveApiBaseUrl(value: string): Promise<string> {
 export async function testApiConnection(value: string): Promise<void> {
   const baseUrl = normalizeApiBaseUrl(value);
   const { data } = await axios.get(`${baseUrl}/health`, { timeout: 7_000 });
-  if (data?.ok !== true) throw new Error("The backend health check did not return a healthy response.");
+  if (
+    data?.service !== "careform-wms" ||
+    data?.ok !== true ||
+    data?.status !== "healthy" ||
+    data?.database !== "connected"
+  ) {
+    throw new Error("The backend health check did not return the healthy CareForm WMS response.");
+  }
 }
 
 api.interceptors.request.use(config => {
@@ -213,6 +220,7 @@ export interface SalesOrder {
   customer_address: string;
   source_type: string;
   source_document_id: number | null;
+  source_documents?: {intake_id: number; filename: string}[];
   warehouse_id: number | null;
   allocation_strategy: "FEFO" | "FIFO";
   status: string;

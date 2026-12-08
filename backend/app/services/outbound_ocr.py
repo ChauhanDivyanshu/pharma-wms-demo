@@ -9,7 +9,7 @@ from PIL import Image
 import pytesseract
 
 
-PARSER_VERSION = "delivery-challan-1"
+PARSER_VERSION = "delivery-challan-2"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 40
 UPLOAD_DIRECTORY = Path(__file__).resolve().parents[2] / "data" / "outbound_uploads"
@@ -18,8 +18,17 @@ _DATE_PATTERN = re.compile(r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})
 _EXPIRY_PATTERN = re.compile(r"\b(0?[1-9]|1[0-2])[/\-](\d{2,4})\b")
 _INTEGER_PATTERN = re.compile(r"^\d{1,9}$")
 _HEADER_PATTERN = re.compile(
-    r"^(?:s\.?\s*no\.?|serial|product(?:\s+name)?|description|batch|expiry|exp\.?|qty|quantity|"
+    r"^(?:s\.?\s*n\.?\s*o?\.?|serial|product(?:\s+name)?|description|batch|expiry|exp\.?|qty|quantity|"
     r"carton|total|grand\s+total|page\s+\d+|terms|signature|authorized)",
+    re.IGNORECASE,
+)
+_TABLE_HEADER_PATTERN = re.compile(r"^(?:s\.?\s*n\.?\s*o?\.?|serial)(?:\s|$)", re.IGNORECASE)
+_TABLE_END_PATTERN = re.compile(
+    r"^(?:total\b|grand\s+total\b|transport\b|terms\b|signature\b|authorized\b|page\s+\d+\b)",
+    re.IGNORECASE,
+)
+_PACK_PATTERN = re.compile(
+    r"^\d+\s*(?:[xX×]\s*\d+|(?:ml|l|gm|mg|mcg|g|tab(?:let)?s?|caps?|vials?)\b)",
     re.IGNORECASE,
 )
 
@@ -87,25 +96,65 @@ def _parse_rows(pages: list[tuple[int, str]]) -> tuple[list[dict[str, Any]], lis
         if _HEADER_PATTERN.match(joined.strip()) or not joined.strip():
             current = None
             return
-        date_match = _EXPIRY_PATTERN.search(joined)
-        if date_match:
+        expiry_matches = list(_EXPIRY_PATTERN.finditer(joined))
+        if expiry_matches:
+            # MARG challans place manufacturing month/year before expiry month/year.
+            date_match = expiry_matches[-1]
             before_expiry = joined[:date_match.start()].strip(" .:-")
             after_expiry = joined[date_match.end():].strip(" .:-")
-            quantity_match = re.match(r"^(\d{1,9})(?:\s|$)", after_expiry)
-            quantity = int(quantity_match.group(1)) if quantity_match else None
             before_tokens = before_expiry.split()
             batch_index = next(
                 (
                     index for index in range(len(before_tokens) - 1, -1, -1)
-                    if re.search(r"[A-Za-z]", before_tokens[index])
-                    and re.search(r"\d", before_tokens[index])
-                    and re.fullmatch(r"[A-Za-z0-9./_-]+", before_tokens[index])
+                    if re.fullmatch(r"[A-Za-z0-9./_-]+", before_tokens[index])
+                    and (
+                        (re.search(r"[A-Za-z]", before_tokens[index]) and re.search(r"\d", before_tokens[index]))
+                        or re.fullmatch(r"\d{4,12}", before_tokens[index])
+                    )
                 ),
                 None,
             )
             batch = before_tokens[batch_index] if batch_index is not None else ""
-            product_tokens = before_tokens[:batch_index] if batch_index is not None else before_tokens
-            product_name = " ".join(product_tokens).strip(" .:-")
+            # The invoice layout prints quantity before manufacturer, pack and product;
+            # the packing-slip layout prints it just after expiry.
+            quantity = None
+            first_value = tokens[0].strip(" .:-") if tokens else ""
+            if _INTEGER_PATTERN.fullmatch(first_value):
+                quantity = int(first_value)
+            if quantity is None:
+                quantity_match = re.match(r"^(\d{1,9})(?:\s|$)", after_expiry)
+                quantity = int(quantity_match.group(1)) if quantity_match else None
+
+            batch_line_index = next(
+                (
+                    index for index, token in enumerate(tokens)
+                    if batch and batch in token.split()
+                ),
+                None,
+            )
+            pack_index = next(
+                (
+                    index for index, token in enumerate(tokens)
+                    if _PACK_PATTERN.match(token.strip(" .:-"))
+                ),
+                None,
+            )
+            product_name = ""
+            if pack_index is not None and batch_line_index is not None and pack_index < batch_line_index:
+                product_name = next(
+                    (
+                        token.strip(" .:-")
+                        for token in tokens[pack_index + 1:batch_line_index]
+                        if token.strip(" .:-")
+                        and not _HEADER_PATTERN.match(token.strip())
+                        and not _EXPIRY_PATTERN.fullmatch(token.strip())
+                        and not _INTEGER_PATTERN.fullmatch(token.strip(" .:-"))
+                    ),
+                    "",
+                )
+            if not product_name:
+                product_tokens = before_tokens[:batch_index] if batch_index is not None else before_tokens
+                product_name = " ".join(product_tokens).strip(" .:-")
             serial = current["serial"]
             if product_name and (quantity is not None or batch):
                 rows.append({
@@ -129,11 +178,28 @@ def _parse_rows(pages: list[tuple[int, str]]) -> tuple[list[dict[str, Any]], lis
         current = None
 
     for page_number, text in pages:
+        table_started = False
         for raw_line in text.splitlines():
             line = re.sub(r"\s+", " ", raw_line.replace("\xa0", " ")).strip()
             if not line:
                 continue
-            if re.match(r"^(?:s\.?\s*no\.?|serial|product|description|batch|expiry|exp\.?|qty|quantity|carton)\b", line, re.I):
+            if _TABLE_HEADER_PATTERN.match(line):
+                table_started = True
+                continue
+            if current is not None and _TABLE_END_PATTERN.match(line):
+                finish()
+                table_started = False
+                continue
+            if re.match(r"^(?:product|description|batch|expiry|exp\.?|qty|quantity|carton)\b", line, re.I):
+                continue
+            row_marker = re.match(r"^(\d{1,3})[.)]\s*$", line)
+            if row_marker and table_started:
+                finish()
+                current = {
+                    "serial": int(row_marker.group(1)),
+                    "page": page_number,
+                    "_tokens": [],
+                }
                 continue
             serial_match = re.match(r"^(\d{1,3})[.)]?\s+(.+)$", line)
             if serial_match:
@@ -173,7 +239,8 @@ def extract_delivery_challan(data: bytes, filename: str) -> dict[str, Any]:
         raise ValueError("No readable text was found in the delivery challan.")
     normalized = re.sub(r"[ \t]+", " ", page_text.replace("\xa0", " "))
     number_match = re.search(
-        r"(?:delivery\s+)?challan\s*(?:no\.?|number|#)\s*:?\s*([A-Z0-9][A-Z0-9/-]{1,39})",
+        r"(?:(?:delivery\s+)?challan|invoice)\s*(?:no\.?|number|#)\s*:?\s*"
+        r"([A-Z0-9][A-Z0-9/-]{1,39})",
         normalized,
         re.IGNORECASE,
     )

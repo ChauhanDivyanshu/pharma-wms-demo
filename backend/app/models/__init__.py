@@ -2,21 +2,23 @@
 
 from .entities import (
     AuditLog, Batch, CartonLocationMovement, CartonStockBalance, Customer,
-    DispatchRecord, Document, GrnCarton, GrnCartonItem, GrnLineItem,
+    DatabaseBackup,
+    DispatchRecord, Document, GrnCarton, GrnCartonItem, GrnLineItem, LabelPrintEvent,
     InventoryLocationBalance, LedgerMovement, LocationMovement, LoginAttempt,
-    Product, PutawayTask, ReceivingAudit, ReceivingVariance, RefreshToken,
-    RfidTag, Role, SalesDocumentIntake, SalesIdempotencyRecord, SalesOrder,
+    Permission, Product, PutawayTask, RbacMigration, ReceivingAudit, ReceivingVariance, RefreshToken,
+    RfidTag, Role, RoleNavigation, RolePermission, SalesDocumentIntake, SalesIdempotencyRecord, SalesOrder,
     SalesOrderEvent, SalesOrderLine, SalesPickEvent, StockReservation, Supplier,
-    User, Warehouse, WarehouseLocation,
+    User, UserRole, Warehouse, WarehouseLocation,
 )
 
 __all__ = [
     "AuditLog", "Batch", "CartonLocationMovement", "CartonStockBalance",
-    "Customer", "DispatchRecord", "Document", "GrnCarton", "GrnCartonItem",
-    "GrnLineItem", "InventoryLocationBalance", "LedgerMovement",
-    "LocationMovement", "LoginAttempt", "Product", "PutawayTask",
-    "ReceivingAudit", "ReceivingVariance", "RefreshToken", "RfidTag", "Role",
+    "Customer", "DatabaseBackup", "DispatchRecord", "Document", "GrnCarton", "GrnCartonItem",
+    "GrnLineItem", "InventoryLocationBalance", "LabelPrintEvent", "LedgerMovement",
+    "LocationMovement", "LoginAttempt", "Permission", "Product", "PutawayTask",
+    "RbacMigration", "ReceivingAudit", "ReceivingVariance", "RefreshToken", "RfidTag", "Role",
+    "RoleNavigation", "RolePermission",
     "SalesDocumentIntake", "SalesIdempotencyRecord", "SalesOrder",
     "SalesOrderEvent", "SalesOrderLine", "SalesPickEvent", "StockReservation",
-    "Supplier", "User", "Warehouse", "WarehouseLocation",
+    "Supplier", "User", "UserRole", "Warehouse", "WarehouseLocation",
 ]

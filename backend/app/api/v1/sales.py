@@ -377,6 +377,12 @@ def _serialize_orders(db: Session, orders: list[SalesOrder]) -> list[dict[str, A
             DispatchRecord.order_id.in_(order_ids),
         )).all()
     }
+    source_documents_by_order: dict[int, list[SalesDocumentIntake]] = {}
+    for source_document in db.scalars(select(SalesDocumentIntake).where(
+        SalesDocumentIntake.order_id.in_(order_ids),
+    ).order_by(SalesDocumentIntake.id)).all():
+        if source_document.order_id is not None:
+            source_documents_by_order.setdefault(source_document.order_id, []).append(source_document)
     users = {
         item.id: item
         for item in db.scalars(select(User).where(
@@ -472,6 +478,10 @@ def _serialize_orders(db: Session, orders: list[SalesOrder]) -> list[dict[str, A
             "warehouse_id": order.warehouse_id,
             "source_type": order.source_type,
             "source_document_id": order.source_document_id,
+            "source_documents": [
+                {"intake_id": item.id, "filename": item.original_filename}
+                for item in source_documents_by_order.get(order.id, [])
+            ],
             "allocation_strategy": order.allocation_strategy,
             "reference": order.reference,
             "remarks": order.remarks,
@@ -1529,6 +1539,18 @@ def _match_products(db: Session, extraction: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+async def _extract_and_match_delivery_challan(data: bytes, filename: str, db: Session) -> dict[str, Any]:
+    try:
+        extraction = await run_in_threadpool(extract_delivery_challan, data, filename)
+    except RuntimeError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(422, "Could not extract the delivery challan. Verify the file and enter the details manually.") from exc
+    return _match_products(db, extraction)
+
+
 def _safe_original_filename(filename: str) -> str:
     name = Path(filename).name
     name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
@@ -1553,6 +1575,30 @@ async def extract_sales_document(
         SalesDocumentIntake.content_hash == content_hash,
     ))
     if existing:
+        if (
+            existing.status == "REVIEW_REQUIRED"
+            and existing.order_id is None
+            and existing.review_json in {"", "{}"}
+            and existing.parser_version != PARSER_VERSION
+        ):
+            extraction = await _extract_and_match_delivery_challan(
+                data,
+                existing.original_filename,
+                db,
+            )
+            db.execute(update(SalesDocumentIntake).where(
+                SalesDocumentIntake.id == existing.id,
+                SalesDocumentIntake.status == "REVIEW_REQUIRED",
+                SalesDocumentIntake.order_id.is_(None),
+                SalesDocumentIntake.review_json.in_(("", "{}")),
+                SalesDocumentIntake.parser_version != PARSER_VERSION,
+            ).values(
+                parser_version=PARSER_VERSION,
+                extracted_json=_json(extraction),
+                updated_at=utcnow(),
+            ))
+            db.commit()
+            db.refresh(existing)
         return {
             "intake_id": existing.id,
             "status": existing.status,
@@ -1560,15 +1606,7 @@ async def extract_sales_document(
             "duplicate": True,
             "extraction": json.loads(existing.extracted_json),
         }
-    try:
-        extraction = await run_in_threadpool(extract_delivery_challan, data, filename)
-    except RuntimeError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(422, "Could not extract the delivery challan. Verify the file and enter the details manually.") from exc
-    extraction = _match_products(db, extraction)
+    extraction = await _extract_and_match_delivery_challan(data, filename, db)
     storage_name = f"{secrets.token_hex(20)}{suffix}"
     UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
     destination = private_upload_path(storage_name)
@@ -1631,6 +1669,30 @@ def review_sales_document(
         return _order_detail(db, intake.order_id)
     if intake.order_id:
         raise HTTPException(409, "This uploaded challan already has a canonical sales order")
+    supporting_ids = payload.supporting_intake_ids
+    if intake_id in supporting_ids or len(set(supporting_ids)) != len(supporting_ids):
+        raise HTTPException(422, "Supporting uploads must be unique and cannot include the primary challan")
+    supporting_intakes = []
+    if supporting_ids:
+        supporting_intakes = db.scalars(select(SalesDocumentIntake).where(
+            SalesDocumentIntake.id.in_(supporting_ids),
+        )).all()
+        if len(supporting_intakes) != len(supporting_ids):
+            raise HTTPException(404, "One or more supporting uploads could not be found")
+        if any(
+            item.status != "REVIEW_REQUIRED"
+            or item.order_id is not None
+            or item.review_json not in {"", "{}"}
+            for item in supporting_intakes
+        ):
+            raise HTTPException(409, "A supporting upload has already been reviewed or linked to an order")
+    all_intakes = [intake, *supporting_intakes]
+    extracted_numbers = {
+        str(json.loads(item.extracted_json).get("document_number") or "").strip().casefold()
+        for item in all_intakes
+    } - {""}
+    if len(extracted_numbers) > 1:
+        raise HTTPException(422, "Supporting uploads must belong to the same challan number")
     raw_extraction = json.loads(intake.extracted_json)
     order_payload = SalesOrderCreate(
         document_number=payload.document_number or raw_extraction.get("document_number") or None,
@@ -1665,12 +1727,25 @@ def review_sales_document(
         "customer_id": payload.customer_id,
         "lines": [line.model_dump(mode="json") for line in payload.lines],
     })
+    for supporting in supporting_intakes:
+        supporting.order_id = order.id
+        supporting.status = "REVIEWED"
+        supporting.review_json = _json({
+            "client_operation_id": payload.client_operation_id,
+            "linked_intake_id": intake.id,
+            "document_number": order.document_number,
+            "supporting_upload": True,
+        })
     try:
         db.flush()
         _save_operation(db, order, "REVIEW", payload.client_operation_id, digest)
         _audit(
             db, order, request, "OCR_REVIEW_CONFIRMED",
-            after={"intake_id": intake.id, "line_count": len(payload.lines)},
+            after={
+                "intake_id": intake.id,
+                "supporting_intake_ids": supporting_ids,
+                "line_count": len(payload.lines),
+            },
             operation_id=payload.client_operation_id, source="OCR",
         )
         db.commit()

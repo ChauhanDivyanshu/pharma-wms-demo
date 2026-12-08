@@ -81,6 +81,7 @@ class SalesDocumentReview(SalesInput):
     allocation_strategy: Literal["FEFO", "FIFO"] = "FEFO"
     reference: str = Field(default="", max_length=120)
     remarks: str = Field(default="", max_length=2000)
+    supporting_intake_ids: list[StrictInt] = Field(default_factory=list, max_length=10)
     lines: list[SalesDocumentReviewLine] = Field(min_length=1, max_length=200)
 
 

@@ -146,24 +146,43 @@ test("media faults prevent sending a physical print", async () => {
 test("IPC rejects untrusted/child frames and persists printer profile separately", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wms-printer-test-"));
   const handlers = new Map();
-  const bridge = registerPrinterIpc({ app: { getPath: () => directory, isPackaged: true }, ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) }, devServerUrl: "http://127.0.0.1:5173" });
+  const authorizations = [];
+  const bridge = registerPrinterIpc({
+    app: { getPath: () => directory, isPackaged: true },
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    devServerUrl: "http://127.0.0.1:5173",
+    authorize: async (token, action) => {
+      if (token !== "authorized-test-token") throw new Error("Backend permission denied");
+      authorizations.push(action);
+    },
+  });
   const frame = { url: "wms://app/index.html" };
   const event = { senderFrame: frame, sender: { mainFrame: frame, isDestroyed: () => false } };
   try {
-    const saved = await handlers.get("wms:printer:save-profile")(event, { widthMm: 80, heightMm: 25 });
+    await assert.rejects(
+      handlers.get("wms:printer:save-profile")(event, { widthMm: 80, heightMm: 25 }),
+      /Backend permission denied/,
+    );
+    assert.ok(!fs.existsSync(path.join(directory, "printer-profile.json")));
+    const saved = await handlers.get("wms:printer:save-profile")(event, { widthMm: 80, heightMm: 25 }, "authorized-test-token");
     assert.equal(saved.widthMm, 80);
-    assert.equal((await handlers.get("wms:printer:profile")(event)).widthMm, 80);
+    assert.equal((await handlers.get("wms:printer:profile")(event, "authorized-test-token")).widthMm, 80);
     assert.ok(!fs.existsSync(path.join(directory, "settings.json")));
-    await assert.rejects(handlers.get("wms:printer:profile")({ ...event, senderFrame: { url: "https://example.com" } }), /trusted/);
-    await assert.rejects(handlers.get("wms:printer:profile")({ ...event, senderFrame: { url: "wms://app/frame" } }), /trusted/);
-    const profile = await handlers.get("wms:printer:profile")(event);
+    await assert.rejects(handlers.get("wms:printer:profile")({ ...event, senderFrame: { url: "https://example.com" } }, "authorized-test-token"), /trusted/);
+    await assert.rejects(handlers.get("wms:printer:profile")({ ...event, senderFrame: { url: "wms://app/frame" } }, "authorized-test-token"), /trusted/);
+    const profile = await handlers.get("wms:printer:profile")(event, "authorized-test-token");
     const prepared = buildCommands(JOB, profile);
     const hash = crypto.createHash("sha256").update(JSON.stringify({ profile, jobs: [prepared.layout.job] })).digest("hex");
     fs.writeFileSync(path.join(directory, "printer-jobs.json"), JSON.stringify([{ requestId: "request-already-done", hash, results: [{ id: JOB.id, status: "confirmed" }] }]));
-    const replay = await handlers.get("wms:printer:print")(event, { requestId: "request-already-done", jobs: [JOB], profile });
+    const replay = await handlers.get("wms:printer:print")(event, { requestId: "request-already-done", jobs: [JOB], profile }, "authorized-test-token");
     assert.equal(replay.replay, true); // no socket is opened
-    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-different-id", jobs: [JOB], profile }), /already sent/);
-    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-duplicate-epc", jobs: [JOB, {...JOB, id: "carton-13"}], profile }), /different persisted EPC/);
-    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-invalid-ver", jobs: [{...JOB, labelVersion:"not-a-fingerprint"}], profile }), /version fingerprint/);
+    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-different-id", jobs: [JOB], profile }, "authorized-test-token"), /already sent/);
+    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-duplicate-epc", jobs: [JOB, {...JOB, id: "carton-13"}], profile }, "authorized-test-token"), /different persisted EPC/);
+    await assert.rejects(handlers.get("wms:printer:print")(event, { requestId: "request-invalid-ver", jobs: [{...JOB, labelVersion:"not-a-fingerprint"}], profile }, "authorized-test-token"), /version fingerprint/);
+    await assert.rejects(
+      handlers.get("wms:printer:print")(event, { requestId: "request-unauthorized", jobs: [JOB], profile }, "unauthorized-token"),
+      /Backend permission denied/,
+    );
+    assert.ok(authorizations.includes("print"));
   } finally { bridge.shutdown(); fs.rmSync(directory, { recursive: true, force: true }); }
 });

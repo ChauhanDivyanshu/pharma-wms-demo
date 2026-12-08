@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+import sqlite3
 
 import fitz
 import pytest
@@ -11,7 +12,7 @@ from app.main import app, seed_demo
 from app.models import (
     Batch, CartonStockBalance, Customer, DispatchRecord, Document, GrnCarton,
     InventoryLocationBalance, LedgerMovement, Product, SalesOrder,
-    SalesOrderEvent, SalesOrderLine, SalesPickEvent, StockReservation,
+    SalesDocumentIntake, SalesOrderEvent, SalesOrderLine, SalesPickEvent, StockReservation,
     WarehouseLocation,
 )
 
@@ -368,11 +369,34 @@ def test_pdf_intake_is_review_only_duplicate_safe_and_creates_canonical_draft(cl
     assert intake["extraction"]["document_number"] == "DC-TEST-884"
     assert intake["extraction"]["lines"][0]["quantity"] == 3
     assert intake["extraction"]["lines"][0]["match_status"] == "EXACT"
+    with app.state.session_factory() as db:
+        stored_intake = db.get(SalesDocumentIntake, intake["intake_id"])
+        stored_intake.parser_version = "delivery-challan-1"
+        stored_intake.extracted_json = '{"document_number":"","lines":[]}'
+        db.commit()
     duplicate = client.post(
         "/api/v1/sales/documents/extract",
         files={"file": ("sample-dc.pdf", content, "application/pdf")},
     )
     assert duplicate.json()["duplicate"] is True
+    assert duplicate.json()["extraction"]["document_number"] == "DC-TEST-884"
+    assert duplicate.json()["extraction"]["lines"][0]["quantity"] == 3
+
+    packing_pdf = fitz.open()
+    packing_page = packing_pdf.new_page()
+    packing_page.insert_text((50, 60), "PACKING SLIP - CHALLAN No DC-TEST-884 Date 12/12/2026")
+    packing_page.insert_text((50, 82), "Party: Aarogya Demo Pharmacy")
+    packing_page.insert_text((50, 130), "S No Product Name Batch Exp Qty")
+    packing_page.insert_text((50, 152), "1 BIVOGRID-100 TAB OUT-10-ABC 08/28 3")
+    packing_content = packing_pdf.tobytes()
+    packing_pdf.close()
+    packing_upload = client.post(
+        "/api/v1/sales/documents/extract",
+        files={"file": ("sample-packing-slip.pdf", packing_content, "application/pdf")},
+    )
+    assert packing_upload.status_code == 201, packing_upload.text
+    supporting_intake_id = packing_upload.json()["intake_id"]
+    assert packing_upload.json()["extraction"]["document_number"] == "DC-TEST-884"
     with app.state.session_factory() as db:
         assert db.get(Batch, stock["batch_id"]).quantity == 10
         assert db.scalar(func_count_reservations()) == 0
@@ -382,6 +406,7 @@ def test_pdf_intake_is_review_only_duplicate_safe_and_creates_canonical_draft(cl
         "client_operation_id": f"review-{secrets_token()}",
         "customer_id": stock["customer_id"],
         "document_date": "2026-12-12",
+        "supporting_intake_ids": [supporting_intake_id],
         "lines": [{
             "product_id": stock["product_id"],
             "quantity": 3,
@@ -394,6 +419,26 @@ def test_pdf_intake_is_review_only_duplicate_safe_and_creates_canonical_draft(cl
     assert reviewed.json()["status"] == "DRAFT"
     assert reviewed.json()["source_type"] == "OCR"
     assert reviewed.json()["document_number"] == "DC-TEST-884"
+    assert {
+        item["intake_id"] for item in reviewed.json()["source_documents"]
+    } == {intake["intake_id"], supporting_intake_id}
+    with app.state.session_factory() as db:
+        primary_intake = db.get(SalesDocumentIntake, intake["intake_id"])
+        supporting_intake = db.get(SalesDocumentIntake, supporting_intake_id)
+        assert supporting_intake.order_id == primary_intake.order_id
+        assert supporting_intake.status == "REVIEWED"
+    with app.state.session_factory() as db:
+        stored_intake = db.get(SalesDocumentIntake, intake["intake_id"])
+        stored_intake.parser_version = "delivery-challan-1"
+        db.commit()
+    confirmed_duplicate = client.post(
+        "/api/v1/sales/documents/extract",
+        files={"file": ("sample-dc.pdf", content, "application/pdf")},
+    )
+    assert confirmed_duplicate.json()["status"] == "REVIEWED"
+    assert confirmed_duplicate.json()["order_id"] == reviewed.json()["id"]
+    with app.state.session_factory() as db:
+        assert db.get(SalesDocumentIntake, intake["intake_id"]).parser_version == "delivery-challan-1"
     assert client.get(f"/api/v1/sales/documents/{intake['intake_id']}/file").status_code == 200
     exported = client.get(f"/api/v1/sales/orders/{reviewed.json()['id']}/document.pdf")
     assert exported.status_code == 200
@@ -410,3 +455,33 @@ def func_count_dispatches():
 
 def func_count_pick_events():
     return select(func.count(SalesPickEvent.id))
+
+
+def test_database_backup_is_integrity_checked_and_reset_preview_is_read_only(client, monkeypatch, tmp_path):
+    backup_directory = tmp_path / "admin-backups"
+    monkeypatch.setenv("WMS_BACKUP_DIR", str(backup_directory))
+    before = client.get("/api/v1/admin/database/status")
+    assert before.status_code == 200
+    product_count = before.json()["counts"]["products"]
+
+    warehouse_preview = client.post("/api/v1/admin/database/reset/preview?mode=warehouse")
+    assert warehouse_preview.status_code == 200
+    assert warehouse_preview.json()["requires_offline_cli"] is True
+    assert warehouse_preview.json()["confirmation_phrase"] == "RESET WAREHOUSE DATA"
+    assert "batches" in warehouse_preview.json()["will_delete"]
+    factory_preview = client.post("/api/v1/admin/database/reset/preview?mode=factory")
+    assert factory_preview.status_code == 200
+    assert factory_preview.json()["confirmation_phrase"] == "FACTORY RESET"
+    assert client.get("/api/v1/admin/database/status").json()["counts"]["products"] == product_count
+
+    created = client.post("/api/v1/admin/database/backup")
+    assert created.status_code == 201, created.text
+    backup = created.json()
+    assert backup["integrity_result"] == "ok"
+    backup_path = backup_directory / backup["filename"]
+    assert backup_path.is_file()
+    with sqlite3.connect(backup_path) as database:
+        assert database.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    downloaded = client.get(f"/api/v1/admin/database/backups/{backup['filename']}/download")
+    assert downloaded.status_code == 200
+    assert downloaded.content.startswith(b"SQLite format 3")

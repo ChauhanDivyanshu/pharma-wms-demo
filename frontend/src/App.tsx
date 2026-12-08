@@ -1,3 +1,4 @@
+import axios from "axios";
 import { useEffect, useState } from "react";
 
 import { useLocation, useNavigate } from "react-router-dom";
@@ -23,8 +24,34 @@ import { MasterData } from "./pages/master-data/MasterData";
 import { Storage } from "./pages/storage/Storage";
 import { StorageSection } from "./pages/storage/StorageSection";
 import { VarianceReports } from "./pages/variance/VarianceReports";
+import { Reports } from "./pages/reports/Reports";
 import { PrinterSettings } from "./pages/settings/PrinterSettings";
+import { Administration } from "./pages/admin/Administration";
 import { storageSectionFromPath, viewForPath, viewPaths } from "./config/navigation";
+import type { AuthUser } from "./types/navigation";
+import { PermissionContext } from "./contexts/PermissionContext";
+
+function storedAuthUser(): AuthUser | null {
+  try {
+    const value = sessionStorage.getItem("wms_user_context");
+    return value ? JSON.parse(value) as AuthUser : null;
+  } catch {
+    return null;
+  }
+}
+
+const viewPermissions: Partial<Record<View, string>> = {
+  dashboard:"dashboard.read", master:"master.read", batches:"inventory.read",
+  inward:"grn.read", grn:"grn.read", outbound:"sales.read",
+  inventory:"inventory.read", storage:"storage.read", variance:"variances.read",
+  printer:"printer.read", rfid:"rfid.read", ledger:"inventory.read", reports:"inventory.read",
+  quality:"inventory.read", adminUsers:"users.read", adminRoles:"roles.read",
+  adminActivity:"audit.read", adminSystem:"system.read", adminDatabase:"database.read",
+};
+const reportPermissions = [
+  "inventory.read", "grn.read", "sales.read", "storage.read",
+  "variances.read", "rfid.read", "printer.read",
+];
 function App() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -32,6 +59,7 @@ function App() {
   const storageLetter = storageSectionFromPath(location.pathname);
   const setView = (next:View) => navigate(viewPaths[next]);
   const [authenticated, setAuthenticated] = useState(Boolean(sessionStorage.getItem("wms_access_token")));
+  const [authUser, setAuthUser] = useState<AuthUser | null>(storedAuthUser);
   const [restoring, setRestoring] = useState(!authenticated);
   const [username, setUsername] = useState(()=>sessionStorage.getItem("wms_username")||"");
   const [apiBaseUrl, setApiBaseUrl] = useState("");
@@ -76,52 +104,85 @@ function App() {
 
   useEffect(() => {
     if (!configReady) return;
-    const refreshToken = sessionStorage.getItem("wms_refresh_token");
-    if (sessionStorage.getItem("wms_access_token")) {
-      if (sessionStorage.getItem("wms_username")) {
-        setRestoring(false);
-      } else if (refreshToken) {
-        api.post("/auth/refresh", {refresh_token: refreshToken}).then(({data}) => {
-          sessionStorage.setItem("wms_access_token", data.access_token);
-          sessionStorage.setItem("wms_refresh_token", data.refresh_token);
-          sessionStorage.setItem("wms_username", data.user.username);
-          setUsername(data.user.username);
+    let active = true;
+    const accept = (data: {access_token:string;refresh_token:string;user:AuthUser}) => {
+      if (!active) return;
+      sessionStorage.setItem("wms_access_token", data.access_token);
+      sessionStorage.setItem("wms_refresh_token", data.refresh_token);
+      sessionStorage.setItem("wms_username", data.user.username);
+      sessionStorage.setItem("wms_user_context", JSON.stringify(data.user));
+      setUsername(data.user.username);
+      setAuthUser(data.user);
+      setAuthenticated(true);
+    };
+    const restore = async () => {
+      const accessToken = sessionStorage.getItem("wms_access_token");
+      const refreshToken = sessionStorage.getItem("wms_refresh_token");
+      if (accessToken) {
+        try {
+          const current = await api.get<AuthUser>("/auth/me");
+          if (!active) return;
+          sessionStorage.setItem("wms_user_context", JSON.stringify(current.data));
+          sessionStorage.setItem("wms_username", current.data.username);
+          setUsername(current.data.username);
+          setAuthUser(current.data);
           setAuthenticated(true);
-        }).catch(() => {
+          setRestoring(false);
+          return;
+        } catch (error) {
+          const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+          if (status !== 401) {
+            const cachedUser = storedAuthUser();
+            if (cachedUser) {
+              setUsername(cachedUser.username);
+              setAuthUser(cachedUser);
+              setAuthenticated(true);
+              setRestoring(false);
+              return;
+            }
+          }
+          sessionStorage.removeItem("wms_access_token");
+        }
+      }
+      if (refreshToken) {
+        try {
+          const {data} = await api.post("/auth/refresh", {refresh_token: refreshToken});
+          accept(data);
+        } catch {
           sessionStorage.removeItem("wms_refresh_token");
           sessionStorage.removeItem("wms_access_token");
+          sessionStorage.removeItem("wms_username");
+          sessionStorage.removeItem("wms_user_context");
           setAuthenticated(false);
-        }).finally(() => setRestoring(false));
+          setAuthUser(null);
+        }
       } else {
         setAuthenticated(false);
-        setRestoring(false);
+        setAuthUser(null);
       }
-    } else if (refreshToken) {
-      api.post("/auth/refresh", {refresh_token: refreshToken}).then(({data}) => {
-        sessionStorage.setItem("wms_access_token", data.access_token);
-        sessionStorage.setItem("wms_refresh_token", data.refresh_token);
-        sessionStorage.setItem("wms_username", data.user.username);
-        setUsername(data.user.username);
-        setAuthenticated(true);
-      }).catch(() => {
-        sessionStorage.removeItem("wms_refresh_token");
-      }).finally(() => setRestoring(false));
-    } else {
-      setRestoring(false);
-    }
+      if (active) setRestoring(false);
+    };
+    void restore();
     const expired = () => {
       setAuthenticated(false);
       setUsername("");
+      setAuthUser(null);
       sessionStorage.removeItem("wms_username");
+      sessionStorage.removeItem("wms_user_context");
     };
     window.addEventListener("wms-session-expired", expired);
-    return () => window.removeEventListener("wms-session-expired", expired);
+    return () => {
+      active = false;
+      window.removeEventListener("wms-session-expired", expired);
+    };
   }, [configReady]);
 
-  const finishLogin = (user: {username:string}) => {
+  const finishLogin = (user: AuthUser) => {
     setApiPreviewMode(false);
     sessionStorage.setItem("wms_username",user.username);
+    sessionStorage.setItem("wms_user_context",JSON.stringify(user));
     setUsername(user.username);
+    setAuthUser(user);
     setAuthenticated(true);
     setPreviewMode(false);
   };
@@ -135,11 +196,16 @@ function App() {
     sessionStorage.removeItem("wms_access_token");
     sessionStorage.removeItem("wms_refresh_token");
     sessionStorage.removeItem("wms_username");
+    sessionStorage.removeItem("wms_user_context");
     setAuthenticated(false);
     setUsername("");
+    setAuthUser(null);
     setPreviewMode(false);
     setView("dashboard");
   };
+  useEffect(()=>{
+    if(authUser?.must_change_password&&view!=="account") navigate(viewPaths.account,{replace:true});
+  },[authUser,view,navigate]);
 
   const saveConnection = async (value: string) => {
     const savedUrl = await saveApiBaseUrl(value);
@@ -148,8 +214,10 @@ function App() {
       sessionStorage.removeItem("wms_access_token");
       sessionStorage.removeItem("wms_refresh_token");
       sessionStorage.removeItem("wms_username");
+      sessionStorage.removeItem("wms_user_context");
       setAuthenticated(false);
       setUsername("");
+      setAuthUser(null);
       setPreviewMode(false);
     }
     setApiBaseUrl(savedUrl);
@@ -173,27 +241,32 @@ function App() {
     return <Login onLogin={finishLogin} connectionState={connectionState} connectionMessage={connectionMessage}/>;
   }
 
-  return <MainLayout view={view} setView={setView} username={username} previewMode={previewMode} sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} connectionState={connectionState} connectionMessage={connectionMessage} logout={logout}>
+  const requiredPermission = viewPermissions[view];
+  const accessDenied = view === "reports"
+    ? !reportPermissions.some(permission => authUser?.permissions.includes(permission))
+    : Boolean(requiredPermission && !authUser?.permissions.includes(requiredPermission));
+  return <PermissionContext.Provider value={authUser?.permissions ?? []}><MainLayout view={view} setView={setView} username={username} navigationVisibility={authUser?.navigation ?? {}} previewMode={previewMode} sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} connectionState={connectionState} connectionMessage={connectionMessage} logout={logout}>
       <fieldset className="page-fieldset" disabled={previewMode && view !== "settings"}>
-        {view === "dashboard" && <Dashboard setView={setView} connectionMessage={connectionMessage}/>}
-        {view === "inward" && <Inward setView={setView}/>}
-        {view === "inventory" && <Inventory/>}
-        {view === "storage" && (storageLetter ? <StorageSection key={storageLetter} letter={storageLetter}/> : <Storage/>)}
-        {view === "variance" && <VarianceReports/>}
-        {view === "printer" && <PrinterSettings/>}
-        {view === "batches" && <Batches/>}
-        {view === "purchasing" && <PendingModule title="Purchase orders" eyebrow="PROCUREMENT" description="Purchase-order APIs are not currently exposed by the connected backend. No local or sample order data is displayed." items={["Purchase-order register and approval status","Create and edit purchase orders","Supplier order lines and receipt tracking"]}/>}
-        {view === "quality" && <PendingModule title="Returns and quality" eyebrow="QUALITY OPERATIONS" description="Return, inspection, and quality-disposition APIs are not currently exposed by the connected backend." items={["Customer and supplier returns","Quality inspection decisions","Quarantine and blocked-stock register"]}/>}
-        {view === "reports" && <PendingModule title="Reports" eyebrow="OPERATIONAL REPORTING" description="Reporting and export APIs are not currently exposed by the connected backend. Reports are intentionally not populated with fabricated data." items={["Inventory and warehouse-wise stock","Expiry and low-stock reports","Stock movement, purchase, and sales reports"]}/>}
-        {view === "rfid" && <Rfid/>}
-        {view === "grn" && <Grn/>}
-        {view === "ledger" && <Ledger/>}
-        {view === "outbound" && <Outbound/>}
-        {view === "master" && <MasterData/>}
-        {view === "account" && <Account username={username} onPasswordChanged={()=>void logout()}/>}
-        {view === "settings" && <ApiSettings apiBaseUrl={apiBaseUrl} connectionState={connectionState} connectionMessage={connectionMessage} onSave={saveConnection}/>}
+        {accessDenied && <div className="content"><section className="card pad"><div className="eyebrow">ACCESS CONTROL</div><h1>Access denied</h1><p>Your assigned roles do not grant permission to open this page.</p></section></div>}
+        {!accessDenied && view === "dashboard" && <Dashboard setView={setView} connectionMessage={connectionMessage}/>}
+        {!accessDenied && view === "inward" && <Inward setView={setView}/>}
+        {!accessDenied && view === "inventory" && <Inventory/>}
+        {!accessDenied && view === "storage" && (storageLetter ? <StorageSection key={storageLetter} letter={storageLetter}/> : <Storage/>)}
+        {!accessDenied && view === "variance" && <VarianceReports/>}
+        {!accessDenied && view === "printer" && <PrinterSettings canConfigure={Boolean(authUser?.permissions.includes("printer.configure"))}/>}
+        {!accessDenied && view === "batches" && <Batches/>}
+        {!accessDenied && view === "quality" && <PendingModule title="Returns and quality" eyebrow="QUALITY OPERATIONS" description="Return, inspection, and quality-disposition APIs are not currently exposed by the connected backend." items={["Customer and supplier returns","Quality inspection decisions","Quarantine and blocked-stock register"]}/>}
+        {!accessDenied && view === "reports" && <Reports permissions={authUser?.permissions ?? []}/>}
+        {!accessDenied && view === "rfid" && <Rfid/>}
+        {!accessDenied && view === "grn" && <Grn/>}
+        {!accessDenied && view === "ledger" && <Ledger/>}
+        {!accessDenied && view === "outbound" && <Outbound/>}
+        {!accessDenied && view === "master" && <MasterData/>}
+        {!accessDenied && view === "account" && <Account username={username} onPasswordChanged={()=>void logout()}/>}
+        {!accessDenied && view === "settings" && <ApiSettings apiBaseUrl={apiBaseUrl} connectionState={connectionState} connectionMessage={connectionMessage} onSave={saveConnection}/>}
+        {!accessDenied && ["adminUsers","adminRoles","adminActivity","adminSystem","adminDatabase"].includes(view) && authUser && <Administration view={view} user={authUser}/>}
       </fieldset>
-  </MainLayout>;
+  </MainLayout></PermissionContext.Provider>;
 }
 
 export default App;

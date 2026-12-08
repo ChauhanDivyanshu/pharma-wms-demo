@@ -3,9 +3,12 @@ import { LogOut, Menu, Warehouse } from "lucide-react";
 import { navigation } from "../config/navigation";
 import type { View, ConnectionState } from "../types/navigation";
 
-type Props = { view: View; setView: (view: View) => void; username: string; previewMode: boolean; sidebarCollapsed: boolean; setSidebarCollapsed: (value: boolean) => void; connectionState: ConnectionState; connectionMessage: string; logout: () => Promise<void>; children: ReactNode };
-export function MainLayout({view,setView,username,previewMode,sidebarCollapsed,setSidebarCollapsed,connectionState,connectionMessage,logout,children}: Props) {
-  const visibleNavigation = navigation.filter(item => !previewMode || item.id !== "account");
+type Props = { view: View; setView: (view: View) => void; username: string; navigationVisibility: Record<string, boolean>; previewMode: boolean; sidebarCollapsed: boolean; setSidebarCollapsed: (value: boolean) => void; connectionState: ConnectionState; connectionMessage: string; logout: () => Promise<void>; children: ReactNode };
+export function MainLayout({view,setView,username,navigationVisibility,previewMode,sidebarCollapsed,setSidebarCollapsed,connectionState,connectionMessage,logout,children}: Props) {
+  const visibleNavigation = navigation.filter(item =>
+    item.id === "account" || item.id === "settings" ||
+    (item.permissionKey !== undefined && navigationVisibility[item.permissionKey] === true),
+  ).filter(item => !previewMode || item.id !== "account");
   const initials = username.split(/[\s@.-]+/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join("");
   return <div className={`${previewMode ? "shell readonly-preview" : "shell"}${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
     <aside className="sidebar">

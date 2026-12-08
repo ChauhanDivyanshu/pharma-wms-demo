@@ -10,7 +10,8 @@ const { PrinterSocket } = require("./transport.cjs");
 const CHANNEL = "wms:printer:";
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function registerPrinterIpc({ app, ipcMain, devServerUrl }) {
+function registerPrinterIpc({ app, ipcMain, devServerUrl, authorize }) {
+  if (typeof authorize !== "function") throw new Error("Trusted backend printer authorization is required.");
   let busy = false, currentRun = null, serviceChild = null, starting = null;
   const profilePath = () => path.join(app.getPath("userData"), "printer-profile.json");
   const journalPath = () => path.join(app.getPath("userData"), "printer-jobs.json");
@@ -93,25 +94,52 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl }) {
     return starting;
   }
 
-  handle("profile", () => getProfile());
-  handle("save-profile", (_event, raw) => { const profile = validateProfile(raw); writeJson(profilePath(), profile); return profile; });
-  handle("preview", (_event, jobs, profile) => {
-    if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > 250) throw new Error("Choose between 1 and 250 labels.");
-    return jobs.map((job) => buildLayout(job, profile || getProfile()));
+  handle("profile", async (_event, accessToken) => {
+    await authorize(accessToken, "read");
+    return getProfile();
   });
-  handle("check", () => status());
-  handle("start", () => startService());
-  handle("history", () => getJournal().slice(-100).reverse());
-  handle("cancel", () => {
+  handle("save-profile", async (_event, raw, accessToken) => {
+    await authorize(accessToken, "configure");
+    const profile = validateProfile(raw);
+    writeJson(profilePath(), profile);
+    return profile;
+  });
+  handle("preview", async (_event, jobs, rawProfile, accessToken) => {
+    await authorize(accessToken, "read");
+    if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > 250) throw new Error("Choose between 1 and 250 labels.");
+    const savedProfile = getProfile();
+    const profile = validateProfile(rawProfile || savedProfile);
+    if (JSON.stringify(profile) !== JSON.stringify(savedProfile)) {
+      await authorize(accessToken, "configure");
+    }
+    return jobs.map((job) => buildLayout(job, profile));
+  });
+  handle("check", async (_event, accessToken) => {
+    await authorize(accessToken, "read");
+    return status();
+  });
+  handle("start", async (_event, accessToken) => {
+    await authorize(accessToken, "configure");
+    return startService();
+  });
+  handle("history", async (_event, accessToken) => {
+    await authorize(accessToken, "read");
+    return getJournal().slice(-100).reverse();
+  });
+  handle("cancel", async (_event, accessToken) => {
+    await authorize(accessToken, "cancel");
     if (!currentRun) return { ok: false, message: "There is no active print batch." };
     currentRun.cancelled = true; currentRun.session?.cancel();
     return { ok: true, message: "Remaining labels stopped. A label already feeding may finish; inspect it." };
   });
-  handle("print", async (event, request) => {
+  handle("print", async (event, request, accessToken) => {
     if (!request || !/^[a-zA-Z0-9-]{10,100}$/.test(request.requestId || "")) throw new Error("A unique print request ID is required.");
     if (!Array.isArray(request.jobs) || request.jobs.length < 1 || request.jobs.length > 250) throw new Error("Choose between 1 and 250 labels.");
     if (busy) throw new Error("The printer is busy. Wait for the active check or print to finish.");
-    const profile = validateProfile(request.profile || getProfile());
+    const profile = getProfile();
+    if (JSON.stringify(validateProfile(request.profile || profile)) !== JSON.stringify(profile)) {
+      throw new Error("The requested printer profile differs from the saved profile. Save it with printer configuration permission first.");
+    }
     const prepared = request.jobs.map((job) => buildCommands(job, profile));
     if (new Set(prepared.map((p) => p.layout.job.id)).size !== prepared.length) throw new Error("A batch cannot contain the same carton/tag twice.");
     if (profile.rollType === "RFID" && new Set(prepared.map((p) => p.layout.job.epc)).size !== prepared.length) throw new Error("Every RFID carton/tag in a batch must have a different persisted EPC.");
@@ -119,9 +147,11 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl }) {
     const journal = getJournal();
     const previous = journal.find((record) => record.requestId === request.requestId);
     if (previous) {
+      await authorize(accessToken, "read");
       if (previous.hash !== hash) throw new Error("This print request ID was already used for different label data.");
       return { ...previous, replay: true };
     }
+    await authorize(accessToken, "print", { ...request, profile });
     const alreadySent = prepared.filter((p) => journal.some((record) => record.results?.some((result) => result.id === p.layout.job.id && ["confirmed", "unknown", "submitted"].includes(result.status))));
     if (alreadySent.length && request.reprint !== true) throw new Error("This carton/tag was already sent or its outcome is unknown. Inspect the previous label, then explicitly select Reprint/retry.");
     busy = true;
