@@ -75,7 +75,8 @@ class SalesDocumentReview(SalesInput):
     client_operation_id: str = Field(min_length=8, max_length=120)
     document_number: str | None = Field(default=None, min_length=1, max_length=60)
     order_number: str | None = Field(default=None, min_length=1, max_length=60)
-    customer_id: StrictInt = Field(gt=0)
+    customer_id: StrictInt | None = Field(default=None, gt=0)
+    party_name: str | None = Field(default=None, max_length=180)
     document_date: date | None = None
     warehouse_id: StrictInt | None = Field(default=None, gt=0)
     allocation_strategy: Literal["FEFO", "FIFO"] = "FEFO"

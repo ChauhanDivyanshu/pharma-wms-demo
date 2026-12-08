@@ -1,6 +1,7 @@
 import hashlib
 import io
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,7 @@ from PIL import Image
 import pytesseract
 
 
-PARSER_VERSION = "delivery-challan-2"
+PARSER_VERSION = "delivery-challan-4"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 40
 UPLOAD_DIRECTORY = Path(__file__).resolve().parents[2] / "data" / "outbound_uploads"
@@ -33,6 +34,87 @@ _PACK_PATTERN = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class PositionedWord:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+
+
+@dataclass(frozen=True)
+class ChallanPage:
+    number: int
+    text: str
+    words: tuple[PositionedWord, ...]
+    width: float
+    height: float
+
+
+def _ocr_image(image: Image.Image) -> tuple[str, tuple[PositionedWord, ...]]:
+    data = pytesseract.image_to_data(
+        image,
+        output_type=pytesseract.Output.DICT,
+        config="--psm 4",
+    )
+    words = []
+    lines: dict[tuple[int, int, int], list[tuple[int, str]]] = {}
+    for index, value in enumerate(data["text"]):
+        text = value.strip()
+        if not text:
+            continue
+        x0 = float(data["left"][index])
+        y0 = float(data["top"][index])
+        width = float(data["width"][index])
+        height = float(data["height"][index])
+        words.append(PositionedWord(x0, y0, x0 + width, y0 + height, text))
+        line_key = (
+            int(data["block_num"][index]),
+            int(data["par_num"][index]),
+            int(data["line_num"][index]),
+        )
+        lines.setdefault(line_key, []).append((int(data["left"][index]), text))
+
+    text = "\n".join(
+        " ".join(word for _, word in sorted(line))
+        for line in lines.values()
+    )
+    return text, tuple(words)
+
+
+def _pdf_positioned_words(page: fitz.Page) -> tuple[PositionedWord, ...]:
+    overlays: list[tuple[tuple[float, float, float, float], set[str]]] = []
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            direction = line.get("dir", (1.0, 0.0))
+            for span in line.get("spans", []):
+                if abs(direction[1]) > 0.05 or float(span["size"]) > 18:
+                    overlay_words = {
+                        _normalized_word(token)
+                        for token in re.findall(r"[A-Za-z0-9]+", span["text"])
+                    }
+                    overlays.append((tuple(span["bbox"]), overlay_words))
+
+    result = []
+    for item in page.get_text("words"):
+        x0, y0, x1, y1, value = item[:5]
+        center_x = (float(x0) + float(x1)) / 2
+        center_y = (float(y0) + float(y1)) / 2
+        normalized = _normalized_word(str(value))
+        if any(
+            normalized in overlay_words
+            and x0 <= center_x <= x1
+            and y0 <= center_y <= y1
+            and box[0] <= center_x <= box[2]
+            and box[1] <= center_y <= box[3]
+            for box, overlay_words in overlays
+        ):
+            continue
+        result.append(PositionedWord(float(x0), float(y0), float(x1), float(y1), str(value)))
+    return tuple(result)
+
+
 def _normalize_date(value: str) -> str | None:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return value
@@ -48,7 +130,7 @@ def _normalize_date(value: str) -> str | None:
         return None
 
 
-def _read_pages(data: bytes, filename: str) -> list[tuple[int, str]]:
+def _read_pages(data: bytes, filename: str) -> list[ChallanPage]:
     extension = Path(filename).suffix.lower()
     if extension == ".pdf":
         try:
@@ -59,16 +141,17 @@ def _read_pages(data: bytes, filename: str) -> list[tuple[int, str]]:
             raise ValueError("Encrypted PDFs are not supported. Upload an unlocked copy.")
         if not document.page_count or document.page_count > MAX_PAGES:
             raise ValueError(f"PDF must contain between 1 and {MAX_PAGES} pages.")
-        pages = []
+        pages: list[ChallanPage] = []
         for index, page in enumerate(document):
             text = page.get_text("text").strip()
+            words = _pdf_positioned_words(page)
             if not text:
                 try:
                     image = Image.open(io.BytesIO(page.get_pixmap(matrix=fitz.Matrix(2, 2)).tobytes("png")))
-                    text = pytesseract.image_to_string(image)
+                    text, words = _ocr_image(image)
                 except pytesseract.TesseractNotFoundError as exc:
                     raise RuntimeError("Scanned PDF requires local Tesseract OCR. Install Tesseract or use a searchable PDF.") from exc
-            pages.append((index + 1, text))
+            pages.append(ChallanPage(index + 1, text, words, page.rect.width, page.rect.height))
         return pages
     if extension in {".png", ".jpg", ".jpeg"}:
         try:
@@ -76,13 +159,207 @@ def _read_pages(data: bytes, filename: str) -> list[tuple[int, str]]:
         except Exception as exc:
             raise ValueError("The image could not be opened; check that it is not corrupt.") from exc
         try:
-            return [(1, pytesseract.image_to_string(image))]
+            text, words = _ocr_image(image)
+            return [ChallanPage(1, text, words, float(image.width), float(image.height))]
         except pytesseract.TesseractNotFoundError as exc:
             raise RuntimeError("Image OCR requires local Tesseract. Install Tesseract or upload a searchable PDF.") from exc
     raise ValueError("Upload a PDF, PNG or JPEG delivery challan.")
 
 
-def _parse_rows(pages: list[tuple[int, str]]) -> tuple[list[dict[str, Any]], list[str]]:
+def _word_lines(words: tuple[PositionedWord, ...]) -> list[list[PositionedWord]]:
+    lines: list[list[PositionedWord]] = []
+    centers: list[float] = []
+    for word in sorted(words, key=lambda item: ((item.y0 + item.y1) / 2, item.x0)):
+        center = (word.y0 + word.y1) / 2
+        tolerance = max(2.5, min(word.y1 - word.y0, 12) * 0.45)
+        if lines and abs(center - centers[-1]) <= tolerance:
+            lines[-1].append(word)
+            centers[-1] = sum((item.y0 + item.y1) / 2 for item in lines[-1]) / len(lines[-1])
+        else:
+            lines.append([word])
+            centers.append(center)
+    return [sorted(line, key=lambda item: item.x0) for line in lines]
+
+
+def _normalized_word(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.casefold())
+
+
+def _table_columns(lines: list[list[PositionedWord]]) -> tuple[float, dict[str, float]] | None:
+    for line in lines:
+        normalized = [_normalized_word(word.text) for word in line]
+        if not (
+            "product" in normalized
+            and "pack" in normalized
+            and "batch" in normalized
+            and any(value in {"sno", "sn", "serial"} for value in normalized)
+        ):
+            continue
+        columns: dict[str, float] = {}
+        for word, value in zip(line, normalized):
+            if value in {"sno", "sn", "serial"}:
+                columns.setdefault("serial", word.x0)
+            elif value == "product":
+                columns.setdefault("product", word.x0)
+            elif value == "pack":
+                columns.setdefault("pack", word.x0)
+            elif value == "batch":
+                columns.setdefault("batch", word.x0)
+            elif value in {"mfgby", "manufacturer"}:
+                columns.setdefault("manufacturer", word.x0)
+            elif value in {"mfg", "mfd", "mfgdate"}:
+                columns.setdefault("manufacturing_date", word.x0)
+            elif value in {"exp", "expiry"}:
+                columns.setdefault("expiry", word.x0)
+            elif value == "quantity" or value.startswith("qty"):
+                columns.setdefault("quantity", word.x0)
+            elif value == "hsn":
+                columns.setdefault("hsn", word.x0)
+            elif value == "mrp":
+                columns.setdefault("mrp", word.x0)
+            elif value == "rate":
+                columns.setdefault("rate", word.x0)
+            elif value in {"cgst", "sgst", "dis", "discount", "amount", "value", "gst"}:
+                columns.setdefault(f"financial_{value}", word.x0)
+        required = {"serial", "product", "pack", "batch", "expiry", "quantity"}
+        if not required.issubset(columns):
+            continue
+        ordered = sorted(
+            (columns[name], name)
+            for name in ("serial", "hsn", "product", "pack", "batch", "manufacturer",
+                         "manufacturing_date", "expiry", "quantity")
+            if name in columns
+        )
+        if any(left[0] >= right[0] for left, right in zip(ordered, ordered[1:])):
+            continue
+        return sum((word.y0 + word.y1) / 2 for word in line) / len(line), columns
+    return None
+
+
+def _cell_text(
+    words: list[PositionedWord],
+    column_name: str,
+    columns: dict[str, float],
+) -> str:
+    ordered = sorted(
+        (x, name) for name, x in columns.items()
+        if name != "serial"
+    )
+    starts = [name for _, name in ordered]
+    if column_name not in starts:
+        return ""
+    position = starts.index(column_name)
+    left = columns[column_name] - 16
+    right = ordered[position + 1][0] - 16 if position + 1 < len(ordered) else float("inf")
+    values = [
+        word for word in words
+        if left <= word.x0 < right
+    ]
+    return " ".join(word.text.strip(" |") for word in sorted(
+        values,
+        key=lambda item: ((item.y0 + item.y1) / 2, item.x0),
+    ) if word.text.strip(" |")).strip()
+
+
+def _parse_positioned_rows(pages: list[ChallanPage]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for page in pages:
+        lines = _word_lines(page.words)
+        page_rows: list[dict[str, Any]] = []
+        header = _table_columns(lines)
+        if header is None:
+            continue
+        header_y, columns = header
+        row_starts: list[tuple[float, int]] = []
+        for line in lines:
+            center = sum((word.y0 + word.y1) / 2 for word in line) / len(line)
+            if center <= header_y:
+                continue
+            for word in line:
+                if word.x0 >= columns["product"] - 16:
+                    continue
+                serial = word.text.strip(" |")
+                if re.fullmatch(r"\d{1,3}[.)]?", serial):
+                    row_starts.append((center, int(serial.rstrip(".)"))))
+                    break
+        row_starts.sort()
+        if not row_starts:
+            continue
+        spacing = [
+            right[0] - left[0]
+            for left, right in zip(row_starts, row_starts[1:])
+            if right[0] > left[0]
+        ]
+        typical_spacing = sorted(spacing)[len(spacing) // 2] if spacing else 16
+        row_window = max(6, min(typical_spacing * 0.55, 24))
+        data_row_starts = []
+        for index, (row_y, serial) in enumerate(row_starts):
+            row_end = row_y + row_window
+            if index + 1 < len(row_starts):
+                row_end = min(row_end, row_starts[index + 1][0] - 2)
+            candidate_words = [
+                word for word in page.words
+                if row_y - 2 <= (word.y0 + word.y1) / 2 < row_end
+            ]
+            candidate_expiry = _cell_text(candidate_words, "expiry", columns)
+            candidate_quantity = _cell_text(candidate_words, "quantity", columns)
+            has_row_data = (
+                bool(_EXPIRY_PATTERN.search(candidate_expiry))
+                and re.search(r"(?<!\d)(\d{1,9}(?:,\d{3})*)(?!\d)", candidate_quantity)
+            )
+            if _cell_text(candidate_words, "product", columns) and has_row_data:
+                data_row_starts.append((row_y, serial))
+        row_starts = data_row_starts
+        if not row_starts:
+            continue
+        for index, (row_y, serial) in enumerate(row_starts):
+            row_end = row_y + row_window
+            if index + 1 < len(row_starts):
+                row_end = min(row_end, row_starts[index + 1][0] - 2)
+            row_words = [
+                word for word in page.words
+                if row_y - 2 <= (word.y0 + word.y1) / 2 < row_end
+            ]
+            product_name = _cell_text(row_words, "product", columns)
+            quantity_text = _cell_text(row_words, "quantity", columns)
+            quantity_match = re.search(r"(?<!\d)(\d{1,9}(?:,\d{3})*)(?!\d)", quantity_text)
+            quantity = int(quantity_match.group(1).replace(",", "")) if quantity_match else None
+            if not product_name:
+                continue
+            quantity_unit = " ".join(
+                word.text.strip(" |")
+                for word in sorted(page.words, key=lambda item: item.x0)
+                if columns["quantity"] - 16 <= word.x0
+                and header_y < (word.y0 + word.y1) / 2 <= header_y + 20
+                and _normalized_word(word.text) in {"str", "pcs", "strip", "strpcs"}
+            )
+            page_rows.append({
+                "serial": serial,
+                "product_name": product_name,
+                "product_code": "",
+                "hsn": _cell_text(row_words, "hsn", columns),
+                "pack": _cell_text(row_words, "pack", columns),
+                "manufacturer": _cell_text(row_words, "manufacturer", columns),
+                "manufacturing_date": _cell_text(row_words, "manufacturing_date", columns),
+                "batch_constraint": _cell_text(row_words, "batch", columns) or None,
+                "expiry": _cell_text(row_words, "expiry", columns),
+                "quantity": quantity,
+                "quantity_unit": quantity_unit,
+                "source_page": page.number,
+                "source_text": " ".join(word.text for word in sorted(row_words, key=lambda item: item.x0))[:500],
+                "review_status": "REVIEW_REQUIRED",
+            })
+        complete_rows = sum(
+            bool(row["product_name"] and row["pack"] and row["batch_constraint"]
+                 and row["expiry"] and row["quantity"] is not None)
+            for row in page_rows
+        )
+        if page_rows and complete_rows / len(page_rows) >= 0.6:
+            rows.extend(page_rows)
+    return rows
+
+
+def _parse_rows(pages: list[ChallanPage]) -> tuple[list[dict[str, Any]], list[str]]:
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     current: dict[str, Any] | None = None
@@ -177,7 +454,9 @@ def _parse_rows(pages: list[tuple[int, str]]) -> tuple[list[dict[str, Any]], lis
             warnings.append(f"Line {current['serial']}: no expiry value found; review the row manually.")
         current = None
 
-    for page_number, text in pages:
+    for page in pages:
+        page_number = page.number
+        text = page.text
         table_started = False
         for raw_line in text.splitlines():
             line = re.sub(r"\s+", " ", raw_line.replace("\xa0", " ")).strip()
@@ -220,6 +499,71 @@ def _parse_rows(pages: list[tuple[int, str]]) -> tuple[list[dict[str, Any]], lis
     return rows, warnings
 
 
+def _valid_party_name(value: str) -> str:
+    candidate = " ".join(value.replace("|", " ").strip(" :;,-.\t").split())
+    normalized = _normalized_word(candidate)
+    if not candidate or normalized in {
+        "name", "partyname", "invoiceno", "invoicedate", "deliveryatt", "phone",
+        "gstin", "cin", "cases", "transport", "ewaybill", "email", "dlno",
+    }:
+        return ""
+    return candidate[:180]
+
+
+def _extract_party_name(pages: list[ChallanPage]) -> str:
+    invalid_labels = {"party", "name", "phone", "gstin", "cin", "email", "delivery", "att", ":"}
+    for page in pages:
+        lines = _word_lines(page.words)
+        for index, line in enumerate(lines):
+            normalized = [_normalized_word(word.text) for word in line]
+            try:
+                party_index = normalized.index("party")
+            except ValueError:
+                continue
+            name_index = next(
+                (position for position in range(party_index + 1, len(normalized)) if normalized[position] == "name"),
+                None,
+            )
+            if name_index is None:
+                continue
+            label_end = line[name_index].x1
+            same_line = [
+                word.text for word in line[name_index + 1:]
+                if word.x0 >= label_end - 2 and _normalized_word(word.text) not in {"", "name"}
+            ]
+            same_value = _valid_party_name(" ".join(same_line))
+            if same_value:
+                return same_value
+            label_start = line[party_index].x0
+            label_y = sum((word.y0 + word.y1) / 2 for word in line) / len(line)
+            for next_line in lines[index + 1:]:
+                next_y = sum((word.y0 + word.y1) / 2 for word in next_line) / len(next_line)
+                if next_y - label_y > 24:
+                    break
+                aligned = [
+                    word.text for word in next_line
+                    if label_start - 24 <= word.x0 <= label_end + 80
+                    and _normalized_word(word.text) not in invalid_labels
+                ]
+                value = _valid_party_name(" ".join(aligned))
+                if value:
+                    return value
+
+    for page in pages:
+        text_lines = page.text.splitlines()
+        for index, line in enumerate(text_lines):
+            if re.search(r"\bparty\s+name\b", line, re.IGNORECASE):
+                same_line = re.split(r"\bparty\s+name\b", line, maxsplit=1, flags=re.IGNORECASE)[-1]
+                value = _valid_party_name(same_line)
+                if value:
+                    return value
+                if index + 1 < len(text_lines):
+                    value = _valid_party_name(text_lines[index + 1])
+                    if value:
+                        return value
+    return ""
+
+
 def extract_delivery_challan(data: bytes, filename: str) -> dict[str, Any]:
     if len(data) > MAX_UPLOAD_BYTES:
         raise ValueError(f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.")
@@ -234,7 +578,7 @@ def extract_delivery_challan(data: bytes, filename: str) -> dict[str, Any]:
         raise ValueError("The file extension is JPEG but the content signature is invalid.")
 
     pages = _read_pages(data, filename)
-    page_text = "\n".join(text for _, text in pages).strip()
+    page_text = "\n".join(page.text for page in pages).strip()
     if not page_text:
         raise ValueError("No readable text was found in the delivery challan.")
     normalized = re.sub(r"[ \t]+", " ", page_text.replace("\xa0", " "))
@@ -250,27 +594,50 @@ def extract_delivery_challan(data: bytes, filename: str) -> dict[str, Any]:
         re.IGNORECASE,
     )
     normalized_date = _normalize_date(date_match.group(1)) if date_match else None
-    party_match = re.search(
-        r"(?:party|customer|buyer)\s*(?:name)?\s*:?\s*([A-Z0-9][A-Z0-9 &.,'()/\-]{1,119})",
+    party = _extract_party_name(pages)
+    rows = _parse_positioned_rows(pages)
+    warnings: list[str] = []
+    if not rows:
+        rows, warnings = _parse_rows(pages)
+    elif any(row["quantity"] is None for row in rows):
+        warnings.extend(
+            f"Line {row['serial']}: quantity could not be read reliably."
+            for row in rows
+            if row["quantity"] is None
+        )
+    if rows:
+        warnings.insert(0, "Extracted values are machine-read suggestions; verify the document before importing.")
+    cases_match = re.search(r"\bcases?\b\s*:?\s*(?:\r?\n\s*)?(\d{1,9})", normalized, re.IGNORECASE)
+    company_match = re.search(
+        r"\b([A-Z][A-Z0-9 .&'/-]{3,110}\bPRIVATE\s+LIMITED)\b",
         normalized,
         re.IGNORECASE,
     )
-    party = party_match.group(1).strip(" .:-") if party_match else ""
-    rows, warnings = _parse_rows(pages)
+    normalized_compact = _normalized_word(normalized)
+    document_format = (
+        "MARG_PACKING_SLIP"
+        if "challancopyforpacking" in normalized_compact
+        else "MARG_DETAILED_CHALLAN"
+        if "challanchallancredit" in normalized_compact
+        else "OTHER"
+    )
     if not number_match:
         warnings.append("Delivery challan number was not found; enter it during review.")
     if not normalized_date:
         warnings.append("Document date was not found; enter it during review.")
     if not party:
-        warnings.append("Party name was not found; select an active customer during review.")
+        warnings.append("Party name was not found; resolve the customer exception before importing.")
     return {
         "parser_version": PARSER_VERSION,
+        "document_format": document_format,
+        "company_name": " ".join(company_match.group(1).split()) if company_match else "",
         "document_number": number_match.group(1) if number_match else "",
         "document_date": normalized_date,
         "party_name": party,
+        "cases": int(cases_match.group(1)) if cases_match else None,
         "lines": rows,
         "warnings": list(dict.fromkeys(warnings)),
-        "source_pages": [{"page": page, "text": text[:12000]} for page, text in pages],
+        "source_pages": [{"page": page.number, "text": page.text[:12000]} for page in pages],
         "content_sha256": hashlib.sha256(data).hexdigest(),
     }
 

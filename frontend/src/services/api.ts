@@ -296,18 +296,25 @@ export interface SalesOrdersPage {
 
 export interface SalesDocumentExtraction {
   parser_version: string;
+  document_format?: string;
+  company_name?: string;
   document_number: string;
   document_date: string | null;
   party_name: string;
+  cases?: number | null;
   warnings: string[];
   lines: {
     serial: number;
     product_name: string;
     product_code: string;
     pack: string;
+    hsn?: string;
+    manufacturer?: string;
+    manufacturing_date?: string;
     batch_constraint: string | null;
     expiry: string;
     quantity: number | null;
+    quantity_unit?: string;
     source_page: number;
     source_text: string;
     review_status: string;
