@@ -134,7 +134,7 @@ export function StorageSection({letter}: {letter: string}) {
 
   return <section className="content warehouse-section-page">
     <button className="button light wh-back" onClick={() => navigate("/storage")}><ArrowLeft size={16}/> A–Z storage</button>
-    <PageTitle eyebrow={`WAREHOUSE / STORAGE / ${section}`} title={`Section ${section} — products & putaway`} caption="Review configured locations, carton receiving records and confirmed stock movements for this section."/>
+    <PageTitle eyebrow={`BASEMENT SECTION ${section}`} title={`Section ${section}`} caption={`Cartons and medicine stock for ${section}, with Ground Floor locations available when loose-item storage is needed.`}/>
     {loading && <div className="notice" role="status">Loading section {section}…</div>}
     {errors.length > 0 && <Notice error="Some section data could not be loaded. Check your connection and permissions; unavailable metrics are shown as —."/>}
     {actionError && <Notice error={actionError}/>}
@@ -195,8 +195,8 @@ export function StorageSection({letter}: {letter: string}) {
       {cartonHistory.data?.length === 0 && <div className="empty">No physical location movements recorded for this carton yet.</div>}
     </article>}
 
-    <article className="card table-card wh-section">
-      <div className="receiving-table-heading"><div><div className="eyebrow">RECEIVED STOCK</div><h2>Pending putaway</h2></div><span>{sectionTasks.length} tasks</span></div>
+    {sectionTasks.length > 0 && <article className="card table-card wh-section">
+      <div className="receiving-table-heading"><div><div className="eyebrow">LOCATION CONFIRMATION</div><h2>Pending putaway</h2></div><span>{sectionTasks.length} tasks</span></div>
       {sectionTasks.map(task => {
         const mixedCarton = (cartons.data || []).find(carton => carton.id === task.carton_id)?.mixed || false;
         const taskLocations = leafLocations.filter(location => mixedCarton ? location.level === "MIXED" : location.level !== "MIXED");
@@ -209,8 +209,7 @@ export function StorageSection({letter}: {letter: string}) {
           <button className="button primary" disabled={confirm.isPending || (!scannedCodes[task.id]?.trim() && !target)} onClick={() => confirm.mutate(task)}>{confirm.isPending && confirm.variables?.id === task.id ? "Confirming…" : "Confirm putaway"}</button>
         </div>;
       })}
-      {!tasks.isLoading && !tasks.isError && !sectionTasks.length && <div className="empty">No pending putaway tasks in section {section}.</div>}
-    </article>
+    </article>}
 
     <article className="card table-card wh-section"><div className="receiving-table-heading"><div><div className="eyebrow">PRODUCT BATCH BALANCES</div><h2>Medicines assigned to section {section}</h2></div></div>
       <div className="table-scroll"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Expiry</th><th>Current units</th><th>Quality</th><th>Recorded batch location</th></tr></thead><tbody>{sectionBatches.filter(batch => !query || `${batch.product} ${batch.batch_number}`.toLowerCase().includes(query)).map(batch => <tr key={batch.id}><td>{batch.product}<small>{sectionProducts.find(product => product.id === batch.product_id)?.code}</small></td><td>{batch.batch_number}</td><td>{batch.expiry_date}</td><td>{count(batch.quantity)}</td><td><span className={`wh-status ${batch.quality_status !== "RELEASED" ? "warning" : ""}`}>{batch.quality_status}</span></td><td>{batch.location || "Unlocated"}</td></tr>)}</tbody></table></div>

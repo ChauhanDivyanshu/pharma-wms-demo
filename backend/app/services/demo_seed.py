@@ -83,6 +83,14 @@ def seed_demo(db: Session):
                     storage_letter=letter,
                 ))
 
+    basement = db.scalar(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id,
+        WarehouseLocation.code == f"{warehouse.code}-BSMT",
+    ))
+    if basement is None:
+        db.add(WarehouseLocation(warehouse_id=warehouse.id, code=f"{warehouse.code}-BSMT",
+                                 name="Basement", level="MIXED", active=True))
+
     product_categories = (
         "Tablets", "Eye Care", "Tablets", "Capsules", "Tablets", "Tablets", "Tablets",
         "Capsules", "Capsules", "Tablets", "Capsules", "Tablets", "Capsules", "Tablets",

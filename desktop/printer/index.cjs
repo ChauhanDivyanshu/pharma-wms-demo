@@ -41,7 +41,18 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl, authorize }) {
       return fn(event, ...args);
     });
   }
-  const getProfile = () => validateProfile(readJson(profilePath(), DEFAULT_PROFILE));
+  const getProfile = () => {
+    let profile = validateProfile(readJson(profilePath(), DEFAULT_PROFILE));
+    const darknessMigration = path.join(app.getPath("userData"), "printer-darkness-default-v1.json");
+    if (!fs.existsSync(darknessMigration)) {
+      if (profile.darkness === 18) {
+        profile = validateProfile({ ...profile, darkness: 20 });
+        writeJson(profilePath(), profile);
+      }
+      writeJson(darknessMigration, { migrated: true });
+    }
+    return profile;
+  };
   const getJournal = () => readJson(journalPath(), []);
   function emit(event, value) { if (!event.sender.isDestroyed()) event.sender.send(CHANNEL + "status", value); }
   async function status() {

@@ -128,6 +128,8 @@ export interface Product {
   suggested_section: string | null;
   active: boolean;
   mrp: number;
+  available_stock?: number;
+  stock_locations?: {id:number;name:string;code:string;path:string[];quantity:number}[];
 }
 
 export interface Warehouse {
@@ -407,6 +409,9 @@ export interface ReceivingCarton {
   verified?: boolean;
   printable?: boolean;
   epc?: string;
+  label_print_status?: "SUBMITTED" | "DEVICE_CONFIRMED" | "FAILED" | "UNKNOWN" | null;
+  label_print_detail?: string | null;
+  label_print_updated_at?: string | null;
   qr_payload?: string;
   storage_section?: string | null;
   reason?: string;

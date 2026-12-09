@@ -95,7 +95,7 @@ export function Storage() {
     return Boolean(target&&task.suggested_section&&target.storage_letter!==task.suggested_section);
   };
   return <section className="content">
-    <PageTitle eyebrow="ALPHABETICAL WAREHOUSE" title="A–Z storage & putaway" caption="Medicine-name sections follow the existing warehouse method; exact bins and stock moves remain operator-confirmed."/>
+    <PageTitle eyebrow="WAREHOUSE STORAGE" title="A–Z storage" caption="Receipts go to Basement under the medicine’s first letter. Select a letter to see its cartons; move a carton to Ground Floor only when needed."/>
     {(overview.isError||tasks.isError||locations.isError||cartons.isError)&&<Notice error="Storage data could not be loaded from the backend. Check your permissions and connection."/>}
     <article className="card pad storage-search-card">
       <label className="table-search storage-search"><Search size={16}/><input aria-label="Search warehouse locations" placeholder="Search medicine, product code, batch, carton, rack, shelf or bin" value={searchText} onChange={event=>setSearchText(event.target.value)}/></label>
@@ -114,8 +114,8 @@ export function Storage() {
       <strong>{item.letter}</strong><span>{item.products} products · {item.cartons} cartons</span><small>{item.available_stock.toLocaleString("en-IN")} located units · {item.occupied_locations}/{item.locations} locations occupied</small>
       {(item.low_stock_alerts>0||item.near_expiry_items>0||item.pending_putaway>0)&&<small className="az-alerts">{item.low_stock_alerts} low stock · {item.near_expiry_items} near expiry · {item.pending_putaway} putaway</small>}
     </button>)}</div>
-    <article className="card table-card storage-putaway">
-      <div className="receiving-table-heading"><div><div className="eyebrow">INWARD · LOCATION CONFIRMATION</div><h2>Putaway queue</h2></div><span>{tasks.data?.filter(item=>item.status==="PENDING").length||0} pending</span></div>
+    {!!tasks.data?.some(item=>item.status==="PENDING")&&<article className="card table-card storage-putaway">
+      <div className="receiving-table-heading"><div><div className="eyebrow">LOCATION CONFIRMATION</div><h2>Pending putaway</h2></div><span>{tasks.data?.filter(item=>item.status==="PENDING").length||0} pending</span></div>
       {tasks.data?.filter(item=>item.status==="PENDING").map(task=><div className="putaway-row" key={task.id}>
         <div className="putaway-product"><strong>{task.product}</strong><small>{task.product_code} · Batch {task.batch} · Exp {task.expiry_date} · {task.quantity.toLocaleString("en-IN")} units</small></div>
         <div className="putaway-suggestion"><span>Suggested: Section {task.suggested_section||"manual selection"}</span><small>{task.suggested_location?`${task.suggested_location.path?.join(" / ")||task.suggested_location.name} · ${task.suggested_location.code}`:"No rack/bin configured yet"}</small></div>
@@ -124,11 +124,10 @@ export function Storage() {
         {needsOverride(task)&&<label className="block-label override-reason">Authorized override reason<input value={overrideReason[task.id]||""} onChange={event=>setOverrideReason({...overrideReason,[task.id]:event.target.value})} placeholder="Required outside the suggested section"/></label>}
         <button className="button primary" disabled={confirm.isPending||!task.suggested_location&&!manualLocation[task.id]&&!scannedCode[task.id]||needsOverride(task)&&!overrideReason[task.id]?.trim()} onClick={()=>confirm.mutate(task)}>{confirm.isPending?"Confirming…":"Confirm putaway"}</button>
       </div>)}
-      {tasks.data&&!tasks.data.some(item=>item.status==="PENDING")&&<div className="empty">No pending putaway tasks.</div>}
       {message&&<div className={message.startsWith("Request")||message.startsWith("Unable")||message.startsWith("Select")?"notice error":"notice"}>{message}</div>}
-    </article>
+    </article>}
     <article className="card table-card storage-putaway">
-      <div className="receiving-table-heading"><div><div className="eyebrow">CARTON TRACEABILITY</div><h2>Carton putaway</h2></div><span>{cartons.data?.length||0} scanned cartons</span></div>
+      <div className="receiving-table-heading"><div><div className="eyebrow">CARTON LOCATIONS</div><h2>Cartons in Basement A–Z</h2><p className="storage-section-help">New receipts go to Basement under the product’s letter. Choose a Ground Floor location only when moving cartons for loose-item storage.</p></div><span>{cartons.data?.length||0} cartons</span></div>
       {cartons.data?.map(carton=>{
         const letters=Array.from(new Set(carton.items.map(item=>item.section)));
         const mixed=carton.mixed||letters.length>1||letters.includes(null);
@@ -140,7 +139,7 @@ export function Storage() {
         return <div className="putaway-row carton-putaway-row" key={carton.id}>
           <div className="putaway-product"><strong>{carton.carton_code}</strong><small>GRN {carton.invoice_number} · {carton.status} · {carton.mixed?"MIXED CARTON":"Single section"}</small><small>{carton.items.map(item=>`${item.product} (${item.quantity})`).join(" · ")||"Carton contents not assigned"}</small></div>
           <div className="putaway-suggestion"><span>Contents: {letters.filter(Boolean).join(", ")||"not classified"}</span><small>{carton.location?`${carton.location.path?.join(" / ")||carton.location.name} · ${carton.location.code}`:"No actual location assigned"}</small></div>
-          <label className="block-label">Destination<select value={cartonDestination[carton.id]||String(carton.location?.id||"")} onChange={event=>setCartonDestination({...cartonDestination,[carton.id]:event.target.value})}><option value="">Select a {mixed?"MIXED":"section"} location</option>{choices.map(item=><option key={item.id} value={item.id}>{item.storage_letter||item.level} · {item.code}</option>)}</select></label>
+          <label className="block-label">Destination<select value={cartonDestination[carton.id]||String(carton.location?.id||"")} onChange={event=>setCartonDestination({...cartonDestination,[carton.id]:event.target.value})}><option value="">Select a {mixed?"MIXED":"section"} location</option>{choices.map(item=><option key={item.id} value={item.id}>{item.path?.join(" / ")||item.name} · {item.code}</option>)}</select></label>
           {needsOverride&&<label className="block-label override-reason">Authorized override reason<input value={cartonOverride[carton.id]||""} onChange={event=>setCartonOverride({...cartonOverride,[carton.id]:event.target.value})} placeholder="Required for unclassified or different section"/></label>}
           {isRelocation&&<label className="block-label override-reason">Movement reason<input value={cartonMoveReason[carton.id]||""} onChange={event=>setCartonMoveReason({...cartonMoveReason,[carton.id]:event.target.value})} placeholder="Why is this carton being moved?"/></label>}
           <button className="button primary" disabled={!(cartonDestination[carton.id]||carton.location)||carton.status==="STORED"&&!isRelocation||assignCarton.isPending||needsOverride&&!cartonOverride[carton.id]?.trim()||isRelocation&&(cartonMoveReason[carton.id]||"").trim().length<3} onClick={()=>assignCarton.mutate(carton)}>{assignCarton.isPending?"Saving…":isRelocation?"Move carton":carton.location?"Update carton location":"Assign carton location"}</button>

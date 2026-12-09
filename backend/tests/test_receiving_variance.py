@@ -52,6 +52,44 @@ def test_twelve_lines_create_twelve_unverified_cartons_and_creation_retry_is_ide
     assert client.get(f"/api/v1/grn/{grn['id']}").json()["can_receive"] is True
 
 
+def test_bulk_carton_verification_is_atomic_and_posts_actual_quantities_once(client):
+    _, grn = new_grn(client, count=3, invoice_number="BULK-VERIFY-ATOMIC")
+    cartons = grn["cartons"]
+    invalid = client.post(f"/api/v1/grn/{grn['id']}/cartons/bulk-verify", json={
+        "items": [
+            {"carton_id": cartons[0]["id"], "actual_quantity": 30},
+            {"carton_id": cartons[1]["id"], "actual_quantity": 24},
+            {"carton_id": cartons[2]["id"], "actual_quantity": 30},
+        ],
+    })
+    assert invalid.status_code == 422
+    assert client.get(f"/api/v1/grn/{grn['id']}").json()["verified_cartons"] == 0
+
+    before = client.get("/api/v1/dashboard/summary").json()["physical_stock"]
+    verified = client.post(f"/api/v1/grn/{grn['id']}/cartons/bulk-verify", json={
+        "items": [
+            {"carton_id": cartons[0]["id"], "actual_quantity": 30},
+            {"carton_id": cartons[1]["id"], "actual_quantity": 24,
+             "acknowledge_variance": True, "reason": "Counted short"},
+            {"carton_id": cartons[2]["id"], "actual_quantity": 0, "physically_present": False,
+             "acknowledge_variance": True, "reason": "Carton not delivered"},
+        ],
+    })
+    assert verified.status_code == 200, verified.text
+    assert verified.json()["verified_count"] == 3
+    result = client.get(f"/api/v1/grn/{grn['id']}").json()
+    assert result["verified_cartons"] == 3
+    assert [carton["verification_status"] for carton in result["cartons"]] == ["MATCHED", "SHORTAGE", "MISSING"]
+    assert sum(bool(carton["printable"]) for carton in result["cartons"]) == 2
+    assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == before
+
+    received = client.post(f"/api/v1/grn/{grn['id']}/receive")
+    assert received.status_code == 200, received.text
+    assert received.json()["received_quantity"] == 54
+    assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == before + 54
+    assert client.post(f"/api/v1/grn/{grn['id']}/receive").status_code == 409
+
+
 @pytest.mark.parametrize("actual,status,delta", [(30, "MATCHED", 0), (24, "SHORTAGE", -6), (36, "EXCESS", 6)])
 def test_actual_receipt_and_variance_match_shortage_excess(client, actual, status, delta):
     _, grn = new_grn(client)
@@ -63,8 +101,14 @@ def test_actual_receipt_and_variance_match_shortage_excess(client, actual, statu
     assert response.json()["variance_quantity"] == delta
     label = client.get(f"/api/v1/storage/cartons/{carton['id']}/label")
     assert label.status_code == 200
+    assert len(label.json()["qr_payload"]) <= 287
     assert label.json()["actual_quantity"] == actual
-    assert label.json()["qr_payload"] == f"WMS:CARTON:{carton['id']}"
+    qr_data = json.loads(label.json()["qr_payload"])
+    assert qr_data["code"] == carton["carton_code"]
+    assert qr_data["epc"] == carton["epc"]
+    assert qr_data["items"][0]["qty"] == 24
+    assert qr_data["items"][0]["product"] == carton["product"]
+    assert qr_data["items"][0]["code"] == carton["product_code"]
     assert label.json()["epc"] == carton["epc"]
     # Both print button retries and verification retries retain one identity/case.
     verify(client, grn, carton, actual)
@@ -164,7 +208,9 @@ def test_repair_verified_manual_line_preserves_variance_and_enables_qr_printing(
     label = client.get(f"/api/v1/storage/cartons/{carton['id']}/label")
     assert label.status_code == 200
     assert label.json()["actual_quantity"] == 24
-    assert label.json()["qr_payload"] == f"WMS:CARTON:{carton['id']}"
+    qr_data = json.loads(label.json()["qr_payload"])
+    assert qr_data["epc"] == carton["epc"]
+    assert qr_data["items"][0]["qty"] == 24
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == stock_before
 
     variance_after = client.get("/api/v1/variances").json()
@@ -182,7 +228,8 @@ def test_label_identity_scan_and_print_audit_are_not_physical_confirmation(clien
     carton = grn["cartons"][0]
     assert client.get(f"/api/v1/storage/cartons/{carton['id']}/label").status_code == 409
     verify(client, grn, carton, 30)
-    for scan in [f"WMS:CARTON:{carton['id']}", json.dumps({"type": "CARTON", "carton_id": carton["id"]}), carton["epc"]]:
+    label_payload = client.get(f"/api/v1/storage/cartons/{carton['id']}/label").json()["qr_payload"]
+    for scan in [f"WMS:CARTON:{carton['id']}", label_payload, json.dumps({"type": "CARTON", "carton_id": carton["id"]}), carton["epc"]]:
         lookup = client.get("/api/v1/storage/search", params={"q": scan})
         assert lookup.status_code == 200
         assert lookup.json()[0]["id"] == carton["id"]
@@ -201,17 +248,23 @@ def test_carton_putaway_updates_location_and_not_total_stock_twice(client):
     verify(client, grn, carton, 24)
     assert client.post(f"/api/v1/grn/{grn['id']}/receive").status_code == 200
     before = client.get("/api/v1/dashboard/summary").json()["physical_stock"]
+    stored_carton = client.get(f"/api/v1/storage/cartons/{carton['id']}").json()
+    assert stored_carton["location"]["name"] == "Basement"
+    inventory_product = next(item for item in client.get("/api/v1/products").json() if item["code"] == carton["product_code"])
+    assert inventory_product["available_stock"] == 24
+    assert any(location["name"] == "Basement" and location["quantity"] == 24
+               for location in inventory_product["stock_locations"])
     warehouse = client.get("/api/v1/warehouses").json()[0]
     locations = client.get(f"/api/v1/warehouses/{warehouse['id']}/locations").json()
     section = next(i for i in locations if i["level"] == "SECTION" and i["storage_letter"] == "B")
     rack = _create_location(client, warehouse["id"], "RACK", "VAR-B-R", "Rack B", section["id"])
     shelf = _create_location(client, warehouse["id"], "SHELF", "VAR-B-S", "Shelf B", rack["id"])
     storage = _create_location(client, warehouse["id"], "BIN", "VAR-B-B", "Bin B", shelf["id"])
-    putaway = client.post(f"/api/v1/storage/cartons/{carton['id']}/location", json={"location_id": storage["id"]})
+    assert not any(t["carton_id"] == carton["id"] for t in client.get("/api/v1/storage/putaway").json())
+    putaway = client.post(f"/api/v1/storage/cartons/{carton['id']}/move", json={
+        "location_id": storage["id"], "reason": "Move carton from Basement to ground floor",
+    })
     assert putaway.status_code == 200, putaway.text
-    task = next(t for t in client.get("/api/v1/storage/putaway").json() if t["carton_id"] == carton["id"])
-    assert task["status"] == "COMPLETED"
-    assert client.post(f"/api/v1/storage/putaway/{task['id']}/confirm", json={"location_id": storage["id"]}).status_code == 409
     row = client.get(f"/api/v1/storage/cartons/{carton['id']}").json()
     assert row["location"]["id"] == storage["id"] and row["status"] == "STORED"
     assert client.get("/api/v1/dashboard/summary").json()["physical_stock"] == before

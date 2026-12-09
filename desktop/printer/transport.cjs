@@ -123,7 +123,9 @@ class PrinterSocket {
     return this.request(commands, (message) => {
       if (/^ZM_PrintLabel_Complete:/.test(message)) {
         if (/fail|error|\bfalse\b/i.test(message)) return new Error(message);
-        if (/^ZM_PrintLabel_Complete:\s*\(Print finished\)\.?$/i.test(message)) return { vendorMessage: message };
+        // The installed SITS service can return Chinese completion text and duplicate trailing periods.
+        const completion = message.replace(/[.。]+$/u, "").trim();
+        if (/^ZM_PrintLabel_Complete:\s*(?:\(\s*Print finished\s*\)|打印完成(?:\s*\(\s*Print finished\s*\))?)$/iu.test(completion)) return { vendorMessage: message };
         return new Error(`Unrecognized completion response: ${message}. Physical outcome is unknown; inspect the label before retrying.`);
       }
       if (/^Print complete[.!。]?$/i.test(message)) return { vendorMessage: message };

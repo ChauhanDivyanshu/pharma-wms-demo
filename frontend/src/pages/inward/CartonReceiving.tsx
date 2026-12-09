@@ -32,6 +32,8 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
   const verified = grn.cartons.filter(carton => carton.verified).length;
   const varianceCount = grn.cartons.filter(carton => carton.verified && Number(carton.variance_quantity) !== 0).length;
   const printables = grn.cartons.filter(carton => carton.printable);
+  const unprintedCartons = printables.filter(carton => !carton.label_print_status);
+  const pendingCartons = grn.cartons.filter(carton => !carton.verified);
   const canReceive = grn.can_receive ?? (
     grn.cartons.length === grn.expected_cartons && verified === grn.expected_cartons
   );
@@ -42,6 +44,7 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
     quantity: carton.actual_quantity == null ? "" : String(carton.actual_quantity),
     reason: carton.reason || "", acknowledged: false, present: carton.physically_present !== false,
   });
+  const manualDraft = (): Draft => ({ quantity: "", reason: "", acknowledged: false, present: true });
   const draftFor = (carton: ReceivingCarton): Draft => drafts[carton.id] ?? savedDraft(carton);
   const clearDraft = (cartonId: number) => setDrafts(current => {
     const next = { ...current }; delete next[cartonId]; return next;
@@ -70,6 +73,40 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
       clearDraft(carton.id);
       setEditing(current => ({ ...current, [carton.id]: false }));
       setNotice(`${carton.carton_code} verified. Actual quantity and any variance are saved.`);
+    },
+    onError: err => setError(errorMessage(err)),
+  });
+  const bulkVerify = useMutation({
+    mutationFn: async () => {
+      if (hasOpenEdits) throw new Error("Save or cancel verification edits before bulk verification.");
+      if (!pendingCartons.length) throw new Error("There are no pending cartons to verify.");
+      const items = pendingCartons.map(carton => {
+        const draft = draftFor(carton);
+        const quantity = draft.present ? Number(draft.quantity) : 0;
+        if ((draft.present && draft.quantity.trim() === "") || !Number.isSafeInteger(quantity) || quantity < 0) {
+          throw new Error(`Enter the physically counted whole quantity for ${carton.carton_code}.`);
+        }
+        const hasVariance = quantity !== carton.expected_quantity;
+        if ((hasVariance || !draft.present) && (!draft.acknowledged || draft.reason.trim().length < 3)) {
+          throw new Error(`${carton.carton_code}: enter a variance reason and acknowledge the shortage, excess, or missing carton.`);
+        }
+        return {
+          carton_id: carton.id,
+          actual_quantity: quantity,
+          physically_present: draft.present,
+          acknowledge_variance: draft.acknowledged,
+          reason: draft.reason.trim(),
+        };
+      });
+      setError("");
+      return api.post(`/grn/${grn.id}/cartons/bulk-verify`, { items });
+    },
+    onSuccess: async () => {
+      const count = pendingCartons.length;
+      setDrafts({});
+      setEditing({});
+      setNotice(`${count} cartons verified together. Actual quantities and any variances are saved.`);
+      await queryClient.invalidateQueries();
     },
     onError: err => setError(errorMessage(err)),
   });
@@ -107,8 +144,17 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
     <progress className="receiving-progress" aria-label="Cartons accounted for" max={grn.expected_cartons || 1} value={verified}/>
     <div className="receiving-toolbar">
       <label className="table-search"><Search size={16}/><input aria-label="Search cartons" placeholder="Scan or search carton, product, batch" value={filter} onChange={event => setFilter(event.target.value)}/></label>
+      {!isPosted && <button className="button secondary" disabled={!pendingCartons.length || verify.isPending || bulkVerify.isPending || hasOpenEdits || !pendingCartons.every(carton => {
+        const draft = draftFor(carton);
+        const quantity = draft.present ? Number(draft.quantity) : 0;
+        const valid = (!draft.present || draft.quantity.trim() !== "") && Number.isSafeInteger(quantity) && quantity >= 0;
+        const variance = quantity !== carton.expected_quantity;
+        return valid && (!(variance || !draft.present) || (draft.acknowledged && draft.reason.trim().length >= 3));
+      })} onClick={() => bulkVerify.mutate()}>
+        <Check size={15}/>{bulkVerify.isPending ? "Verifying cartons…" : `Verify all entered quantities (${pendingCartons.length} pending)`}
+      </button>}
       <button className="button secondary" onClick={() => navigate("/printer-settings")}>Roll printer settings</button>
-      <button className="button primary" disabled={!printables.length || loadingLabels || hasOpenEdits} onClick={() => void openPrint(printables)}><Printer size={15}/>{loadingLabels ? "Loading labels…" : `Print verified labels (${printables.length})`}</button>
+      <button className="button primary" disabled={!unprintedCartons.length || loadingLabels || hasOpenEdits || verify.isPending || bulkVerify.isPending} onClick={() => void openPrint(unprintedCartons)}><Printer size={15}/>{loadingLabels ? "Loading labels…" : unprintedCartons.length ? `Print unprinted labels (${unprintedCartons.length})` : printables.length && printables.every(carton => carton.label_print_status === "DEVICE_CONFIRMED") ? "All labels printed" : "Review label status"}</button>
     </div>
     <article className="card table-card"><div className="table-scroll"><table>
       <thead><tr><th>Carton / product</th><th>Batch / expiry</th><th>Invoice qty</th><th>Actual qty</th><th>Variance / section</th><th>Verification</th><th>Action</th></tr></thead>
@@ -122,36 +168,37 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
         const hasVariance = valid && delta !== 0;
         const pending = verify.isPending && verify.variables?.carton.id === carton.id;
         return <tr key={carton.id} data-carton={carton.carton_code}>
-          <td><strong>{carton.carton_code}</strong><span className="carton-product">{carton.product}</span><small>{carton.product_code}</small></td>
-          <td><span className="mono">{carton.batch}</span><small>{carton.expiry_date}</small></td>
-          <td>{expected.toLocaleString("en-IN")}</td>
-          <td>{editable ? <div className="quantity-verification">
-            <input className="table-input quantity" type="number" min="0" step="1" aria-label={`Actual quantity ${carton.carton_code}`}
-              value={draft.present ? draft.quantity : "0"} disabled={!draft.present || pending} placeholder="Count"
+          <td data-label="Carton / product"><strong>{carton.carton_code}</strong><span className="carton-product">{carton.product}</span><small>{carton.product_code}</small></td>
+          <td data-label="Batch / expiry"><span className="mono">{carton.batch}</span><small>{carton.expiry_date}</small></td>
+          <td data-label="Invoice qty">{expected.toLocaleString("en-IN")}</td>
+          <td data-label="Actual qty">{editable ? <div className="quantity-verification">
+            <input className="table-input quantity" type="number" min="0" step="1" inputMode="numeric" aria-label={`Actual quantity ${carton.carton_code}`}
+              value={draft.present ? draft.quantity : "0"} disabled={!draft.present || pending || bulkVerify.isPending} placeholder="Count"
+              onWheel={event => event.currentTarget.blur()}
               onChange={event => updateDraft(carton, { quantity: event.target.value, acknowledged: false })}/>
             <label className="inline-checkbox"><input type="checkbox" checked={!draft.present}
-              disabled={pending} onChange={event => updateDraft(carton, { present: !event.target.checked, quantity: event.target.checked ? "0" : "", acknowledged: false })}/>Carton missing</label>
+              disabled={pending || bulkVerify.isPending} onChange={event => updateDraft(carton, { present: !event.target.checked, quantity: event.target.checked ? "0" : "", acknowledged: false })}/>Carton missing</label>
           </div> : <strong>{carton.actual_quantity ?? "—"}</strong>}</td>
-          <td><span className={`pill ${Number(carton.variance_quantity) !== 0 && carton.verified ? "warning" : ""}`}>
+          <td data-label="Variance / section"><span className={`pill ${Number(carton.variance_quantity) !== 0 && carton.verified ? "warning" : ""}`}>
             {carton.verified ? `${Number(carton.variance_quantity) > 0 ? "+" : ""}${carton.variance_quantity ?? 0}` : "Not counted"}</span>
             <small>Section {carton.storage_section || "requires assignment"}</small>
             {editable && hasVariance && <div className="variance-ack">
               <span><AlertTriangle size={13}/> {Math.abs(delta)} {delta < 0 ? "short" : "extra"}</span>
-              <input aria-label={`Variance reason ${carton.carton_code}`} placeholder="Reason / remarks" maxLength={500} disabled={pending} value={draft.reason} onChange={event => updateDraft(carton, { reason: event.target.value })}/>
-              <label className="inline-checkbox"><input type="checkbox" checked={draft.acknowledged} disabled={pending} onChange={event => updateDraft(carton, { acknowledged: event.target.checked })}/>Accept actual count and record variance</label>
+              <input aria-label={`Variance reason ${carton.carton_code}`} placeholder="Reason / remarks" maxLength={500} disabled={pending || bulkVerify.isPending} value={draft.reason} onChange={event => updateDraft(carton, { reason: event.target.value })}/>
+              <label className="inline-checkbox"><input type="checkbox" checked={draft.acknowledged} disabled={pending || bulkVerify.isPending} onChange={event => updateDraft(carton, { acknowledged: event.target.checked })}/>Accept actual count and record variance</label>
             </div>}
           </td>
-          <td><span className={`pill ${carton.verification_status === "MATCHED" ? "" : "warning"}`}>{carton.verification_status || "PENDING"}</span>
+          <td data-label="Verification"><span className={`pill ${carton.verification_status === "MATCHED" ? "" : "warning"}`}>{carton.verification_status || "PENDING"}</span>
             {carton.verified && <small>{carton.verified_by}{carton.verified_at ? ` · ${new Date(carton.verified_at).toLocaleString()}` : ""}</small>}</td>
-          <td><div className="carton-actions">
+          <td data-label="Action"><div className="carton-actions">
             {editable ? <>
-              <button className="button primary" disabled={verify.isPending || !valid || (hasVariance && (!draft.acknowledged || draft.reason.trim().length < 3))}
+              <button className="button primary" disabled={verify.isPending || bulkVerify.isPending || !valid || (hasVariance && (!draft.acknowledged || draft.reason.trim().length < 3))}
                 onClick={() => verify.mutate({ carton, draft })}><Check size={14}/>{pending ? "Saving…" : "Verify quantity"}</button>
               {editing[carton.id] && <button className="button light" disabled={pending} onClick={() => { clearDraft(carton.id); setEditing(current => ({ ...current, [carton.id]: false })); }}>Cancel edit</button>}
             </> : <>
-              {carton.printable && <button className="button light" disabled={loadingLabels || hasOpenEdits} onClick={() => void openPrint([carton])}><Printer size={14}/> Print QR</button>}
+              {carton.printable && <button className="button light" disabled={loadingLabels || hasOpenEdits} onClick={() => void openPrint([carton])}><Printer size={14}/> {carton.label_print_status === "DEVICE_CONFIRMED" ? "Reprint QR" : carton.label_print_status === "UNKNOWN" || carton.label_print_status === "SUBMITTED" ? "Inspect / retry QR" : "Print QR"}</button>}
               {carton.verified && !carton.printable && <small>No received contents to label</small>}
-              {!isPosted && <button className="button light" disabled={receive.isPending} onClick={() => { setDrafts(current => ({ ...current, [carton.id]: savedDraft(carton) })); setEditing(current => ({ ...current, [carton.id]: true })); }}>Edit verification</button>}
+              {!isPosted && <button className="button light" disabled={receive.isPending || bulkVerify.isPending} onClick={() => { setDrafts(current => ({ ...current, [carton.id]: manualDraft() })); setEditing(current => ({ ...current, [carton.id]: true })); }}>Edit verification</button>}
             </>}
           </div></td>
         </tr>;
@@ -159,8 +206,8 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
     </table></div>
       {!visible.length && <div className="empty">No matching cartons.</div>}
       <div className="post-row">
-        <span>{isPosted ? "Receipt is read-only. Reprints retain the same carton identity." : hasOpenEdits ? "Save or cancel the open verification edits before completing this receipt." : "Verify each carton; shortages and excess quantities remain in the variance report. Inventory receives the actual quantity."}</span>
-        {isPosted ? <button className="button primary" onClick={() => navigate("/storage")}>Open A–Z storage & putaway</button>
+        <span>{isPosted ? "Receipt is read-only. Cartons are assigned to Basement; use product inventory to view current stock and location." : hasOpenEdits ? "Save or cancel the open verification edits before completing this receipt." : "Verify each carton; shortages and excess quantities remain in the variance report. Inventory receives the actual quantity."}</span>
+        {isPosted ? <button className="button primary" onClick={() => navigate("/inventory")}>View product inventory</button>
           : <button className="button primary" disabled={!canReceive || hasOpenEdits || receive.isPending || verify.isPending} onClick={() => receive.mutate()}>{receive.isPending ? "Posting…" : "Complete receipt & post stock"}</button>}
       </div>
     </article>
@@ -191,6 +238,6 @@ export function CartonReceiving({ grn }: { grn: GrnReceiving }) {
         })}
       </ol>}
     </article>
-    {jobs && <TrackedLabelPrintDialog jobs={jobs} onClose={() => setJobs(null)}/>}
+    {jobs && <TrackedLabelPrintDialog jobs={jobs} onComplete={canReceive && !isPosted && jobs.length === unprintedCartons.length && printables.every(carton => !carton.label_print_status || carton.label_print_status === "DEVICE_CONFIRMED") ? async () => { await receive.mutateAsync(); setJobs(null); void queryClient.invalidateQueries({ queryKey: ["grn-receiving", grn.id] }); } : undefined} onClose={() => { setJobs(null); void queryClient.invalidateQueries({ queryKey: ["grn-receiving", grn.id] }); }}/>}
   </section>;
 }

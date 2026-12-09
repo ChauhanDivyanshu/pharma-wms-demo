@@ -98,11 +98,11 @@ export interface PrinterIpcBridge {
 export const DEFAULT_PRINTER_PROFILE: PrinterProfile = {
   driver: "IDENTIUM_LEGACY_USB", widthMm: 100, heightMm: 25, gapMm: 2,
   printAreaHeightMm: 25, dpi: 203, offsetXMm: 0, offsetYMm: 0,
-  rollType: "RFID", template: "compact", darkness: 18, speed: 2,
+  rollType: "RFID", template: "compact", darkness: 20, speed: 2,
 };
 
 export const LABEL_ROLL_PRESETS = [
-  [100, 25], [100, 75], [50, 50], [80, 25], [80, 32], [30, 15],
+  [100, 25], [100, 75], [73, 21], [50, 50], [80, 25], [80, 32], [30, 15],
   [38, 55], [50, 25], [45, 20], [45, 45], [50, 32],
 ] as const;
 

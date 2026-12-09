@@ -8,9 +8,10 @@ interface Props {
   onClose: () => void;
   onSubmitted?: (request: { requestId: string; jobs: PrintLabelJob[]; rfidEncodingRequested: boolean; reprintRequested: boolean }) => Promise<void> | void;
   onResult?: (result: PrintBatchResult) => Promise<void> | void;
+  onComplete?: () => Promise<void> | void;
 }
 
-export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props) {
+export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult, onComplete }: Props) {
   const printer = getPrinter();
   const permissions = useCurrentPermissions();
   const canConfigure = permissions.includes("printer.configure");
@@ -25,6 +26,12 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
   const [result, setResult] = useState<PrintBatchResult | null>(null);
   const [events, setEvents] = useState<Record<string, PrintStatusEvent>>({});
   const requestId = useRef("");
+
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previousOverflow; };
+  }, []);
   const canReadPrinter = ["printer.read", "grn.print_qr", "rfid.print"]
     .some((permission) => permissions.includes(permission));
   const canPrintLabels = jobs.length > 0 && jobs.every((job) =>
@@ -108,6 +115,14 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
     finally { setPrinting(false); }
   };
 
+  const completeReceipt = async () => {
+    if (!onComplete || working || printing) return;
+    setWorking(true); setMessage("");
+    try { await onComplete(); }
+    catch (error) { setMessage(printerError(error)); }
+    finally { setWorking(false); }
+  };
+
   return <div className="printer-modal-backdrop"><section className="printer-modal" role="dialog" aria-modal="true" aria-labelledby="label-print-title">
     <header className="printer-modal-header"><div><div className="eyebrow">IDENTIUM RFID / BARCODE ROLL PRINTER</div><h2 id="label-print-title">Print {jobs.length === 1 ? "carton label" : `${jobs.length} labels`}</h2></div><button type="button" className="button light" onClick={onClose} disabled={printing}>Close</button></header>
     {!printer && <div className="printer-note warning" role="status">{DESKTOP_PRINTER_MESSAGE}</div>}
@@ -129,11 +144,11 @@ export function LabelPrintDialog({ jobs, onClose, onSubmitted, onResult }: Props
       <p className="printer-hint">{profile.rollType === "RFID" ? "RFID mode requests an EPC write to the tag chip as well as printing. A completion message does not independently prove the EPC was read back." : "Plain mode prints the QR and text without writing RFID memory."}</p>
       <ul className="printer-status-list">{jobs.map((job) => {
         const final = result?.results.find((item) => item.id === job.id), event = events[job.id];
-        return <li key={job.id}><strong>{job.cartonCode || job.id} — {job.productName}</strong><span>{final?.status || event?.status || "Ready for validation"}</span>{final?.message && <p>{final.message}</p>}</li>;
+        return <li key={job.id}><strong>{job.cartonCode || job.id} — {job.productName}</strong><span>{final?.status || event?.status || "Ready for validation"}</span>{profile.rollType === "RFID" && job.epc && <code className="printer-epc">EPC to encode: {job.epc}</code>}{final?.message && <p>{final.message}</p>}</li>;
       })}</ul>
     </div></div>
     {message && <div className="notice" role="status">{message}</div>}
     {!canPrintLabels && <div className="notice" role="status">Your role does not have all permissions required for this label, the selected roll mode, or reprint.</div>}
-    <div className="printer-actions"><button type="button" className="button primary" disabled={!printer || !layout || !!layoutError || !ready || working || printing || !canPrintLabels} onClick={() => void print()}>{printing ? "Printing…" : reprint ? "Reprint on roll printer" : "Print on roll printer"}</button>{printing && <button type="button" className="button secondary" disabled={!canReadPrinter} onClick={() => void printer?.cancelPrint().then((response) => setMessage(response.message)).catch((error) => setMessage(printerError(error)))}>Stop remaining labels</button>}</div>
+    <div className="printer-actions"><button type="button" className="button primary" disabled={!printer || !layout || !!layoutError || !ready || working || printing || !canPrintLabels} onClick={() => void print()}>{printing ? "Printing…" : reprint ? "Reprint on roll printer" : "Print on roll printer"}</button>{printing && <button type="button" className="button secondary" disabled={!canReadPrinter} onClick={() => void printer?.cancelPrint().then((response) => setMessage(response.message)).catch((error) => setMessage(printerError(error)))}>Stop remaining labels</button>}{onComplete && result?.ok && result.results.length === jobs.length && result.results.every((item) => item.status === "confirmed") && <button type="button" className="button primary" disabled={printing || working} onClick={() => void completeReceipt()}>{working ? "Submitting receipt…" : "Submit GRN & post stock"}</button>}</div>
   </section></div>;
 }

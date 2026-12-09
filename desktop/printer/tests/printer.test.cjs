@@ -6,14 +6,14 @@ const net = require("node:net");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { buildCommands, buildLayout, validateProfile } = require("../label.cjs");
+const { DEFAULT_PROFILE, buildCommands, buildLayout, validateProfile } = require("../label.cjs");
 const { PrinterSocket, readFrames, frame } = require("../transport.cjs");
 const { registerPrinterIpc } = require("../index.cjs");
 
 const JOB = { id: "carton-12", qrData: "GRN-00004-CTN-012", epc: "E3133378058EBDA2FC81AA97", productName: "LINADIA-DZ 5/10 TAB", cartonCode: "GRN-00004-CTN-012", batchNumber: "MHT2601861", expiryDate: "2028-06-30", quantity: 24, unit: "packets", section: "L", grnNumber: "GRN-00004" };
 
 test("all provided roll presets preserve dot geometry and content bounds", () => {
-  for (const dpi of [203, 300, 600]) for (const [widthMm, heightMm] of [[100, 25], [100, 75], [50, 50], [80, 25], [80, 32], [30, 15], [38, 55], [50, 25], [45, 20], [45, 45], [50, 32]]) {
+  for (const dpi of [203, 300, 600]) for (const [widthMm, heightMm] of [[100, 25], [100, 75], [73, 21], [50, 50], [80, 25], [80, 32], [30, 15], [38, 55], [50, 25], [45, 20], [45, 45], [50, 32]]) {
     const result = buildCommands(JOB, { widthMm, heightMm, dpi, printAreaHeightMm: heightMm });
     assert.equal(result.layout.widthDots, Math.round(widthMm * dpi / 25.4));
     assert.equal(result.layout.heightDots, Math.round(heightMm * dpi / 25.4));
@@ -24,14 +24,29 @@ test("all provided roll presets preserve dot geometry and content bounds", () =>
   }
 });
 
-test("RFID write is explicit and keeps the EPC separate from QR content", () => {
-  const rfid = buildCommands(JOB, { rollType: "RFID" }).commands;
-  const plain = buildCommands({ ...JOB, epc: undefined }, { rollType: "PLAIN" }).commands;
+test("RFID chip write is explicit and matches the EPC in the JSON QR", () => {
+  const qrPayload = JSON.stringify({ type: "CARTON", code: JOB.cartonCode, epc: JOB.epc });
+  const job = { ...JOB, qrData: qrPayload };
+  const rfid = buildCommands(job, { rollType: "RFID" }).commands;
+  const plain = buildCommands({ ...job, epc: undefined }, { rollType: "PLAIN" }).commands;
   assert.ok(rfid.includes(`ZM_RW_RfidFormat|1|0|0|12|1|${JOB.epc}`));
   assert.ok(!plain.some((value) => value.startsWith("ZM_RW_RfidFormat")));
-  assert.ok(rfid.find((value) => value.startsWith("ZM_DrawBar2D_QR")).endsWith(JOB.qrData));
-  assert.ok(!rfid.find((value) => value.startsWith("ZM_DrawBar2D_QR")).includes(JOB.epc));
+  assert.ok(rfid.find((value) => value.startsWith("ZM_DrawBar2D_QR")).endsWith(qrPayload));
+  assert.ok(rfid.find((value) => value.startsWith("ZM_DrawBar2D_QR")).includes(JOB.epc));
   assert.throws(() => buildCommands({ ...JOB, epc: "123" }, {}), /24-hex/);
+});
+
+test("JSON QR payloads preserve quotes and allow EPC detail within the compact roll limit", () => {
+  const payload = JSON.stringify({ type: "CARTON", id: 12, code: JOB.cartonCode, epc: JOB.epc,
+    grn: JOB.grnNumber, invoice: "CO2627/5211", items: [{ product: JOB.productName, code: "CF-001",
+      batch: JOB.batchNumber, expiry: JOB.expiryDate, qty: JOB.quantity, unit: JOB.unit }], location: "Basement" });
+  assert.ok(payload.length <= 287);
+  assert.equal(JSON.parse(payload).epc, JOB.epc);
+  const prepared = buildCommands({ ...JOB, qrData: payload }, { widthMm: 73, heightMm: 21, printAreaHeightMm: 21 });
+  assert.ok(prepared.commands.find((command) => command.startsWith("ZM_DrawBar2D_QR")).endsWith(payload));
+  assert.ok(prepared.layout.qr.moduleSize >= 2);
+  assert.throws(() => buildCommands({ ...JOB, qrData: `${payload}|ZM_PrintLabel|1|1` }, {}), /separator/);
+  assert.equal(DEFAULT_PROFILE.darkness, 20);
 });
 
 test("physical label height stays independent of print area and DPI", () => {
@@ -47,8 +62,8 @@ test("physical label height stays independent of print area and DPI", () => {
 });
 
 test("reject command injection and preserve validated QR references without truncation", () => {
-  assert.throws(() => buildCommands({ ...JOB, qrData: "foo|ZM_PrintLabel|100|1" }, {}), /compact/);
-  assert.throws(() => buildCommands({ ...JOB, qrData: "x".repeat(97) }, {}), /compact/);
+  assert.throws(() => buildCommands({ ...JOB, qrData: "foo|ZM_PrintLabel|100|1" }, {}), /separator/);
+  assert.throws(() => buildCommands({ ...JOB, qrData: "x".repeat(288) }, {}), /287/);
   assert.throws(() => buildCommands({ ...JOB, quantity: -1 }, {}), /quantity/);
   const commands = buildCommands({ ...JOB, productName: "Name\nZM_PrintLabel|100|1" }, {}).commands;
   assert.equal(commands.filter((value) => value.startsWith("ZM_PrintLabel")).length, 1);
@@ -92,7 +107,7 @@ async function fakeService(mode, run) {
           if (mode === "disconnect") socket.destroy();
           else if (mode === "failure") socket.write(frame("ZM_PrintLabel_Complete:(RFID write failed)."));
           else if (mode === "ambiguous") socket.write(frame("ZM_PrintLabel_Complete:0"));
-          else socket.write(frame("ZM_PrintLabel_Complete:(Print finished)."));
+          else socket.write(frame(mode === "chinese_success" ? "ZM_PrintLabel_Complete:打印完成(Print finished).." : "ZM_PrintLabel_Complete:(Print finished)."));
         }
         if (command === "ClosePort") socket.end();
       }
@@ -109,6 +124,15 @@ test("protocol waits for explicit completion, not just a connected socket", asyn
     await socket.connect(); await socket.openPort(); await socket.ready();
     const completion = await socket.print(buildCommands(JOB, {}).commands);
     assert.match(completion.vendorMessage, /Print finished/); assert.equal(count(), 1); socket.close();
+  });
+});
+
+test("Chinese SITS completion response confirms a completed label", async () => {
+  await fakeService("chinese_success", async (port) => {
+    const socket = new PrinterSocket({ port });
+    await socket.connect(); await socket.openPort(); await socket.ready();
+    const completion = await socket.print(buildCommands(JOB, {}).commands);
+    assert.match(completion.vendorMessage, /打印完成/); socket.close();
   });
 });
 

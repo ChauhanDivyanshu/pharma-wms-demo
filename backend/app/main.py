@@ -15,6 +15,7 @@ from app.database.legacy_schema import apply_additive_legacy_schema
 from app.database.rbac_migration import apply_rbac_migration
 from app.database.session import SessionLocal, acquire_database_lock, engine
 from app.services.demo_seed import seed_demo
+from app.services.receiving_service import migrate_pending_grn_putaway_to_basement
 from app.api.v1.overview import router as overview_router
 from app.api.v1.inventory import router as inventory_router
 from app.api.v1.receiving import router as receiving_router
@@ -32,10 +33,12 @@ apply_additive_legacy_schema(engine)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if os.getenv("WMS_SEED_DEMO_DATA", "true").strip().lower() not in {"0", "false", "no", "off"}:
-        session_factory = getattr(_app.state, "session_factory", None) or SessionLocal
-        with session_factory() as db:
+    session_factory = getattr(_app.state, "session_factory", None) or SessionLocal
+    with session_factory() as db:
+        if os.getenv("WMS_SEED_DEMO_DATA", "true").strip().lower() not in {"0", "false", "no", "off"}:
             seed_demo(db)
+        migrate_pending_grn_putaway_to_basement(db)
+        db.commit()
     yield
 
 
