@@ -37,6 +37,18 @@ class CartonQuantityInput(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
+class BulkCartonQuantityItem(BaseModel):
+    carton_id: StrictInt = Field(gt=0)
+    actual_quantity: StrictInt = Field(ge=0)
+    physically_present: bool = True
+    acknowledge_variance: bool = False
+    reason: str = Field(default="", max_length=500)
+
+
+class BulkCartonQuantityInput(BaseModel):
+    items: list[BulkCartonQuantityItem] = Field(min_length=1, max_length=250)
+
+
 class GrnLineVerificationInput(BaseModel):
     verified_quantity: StrictInt = Field(ge=0)
     acknowledge_variance: bool = False

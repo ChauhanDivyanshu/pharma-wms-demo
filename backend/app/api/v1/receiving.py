@@ -7,18 +7,29 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from app.database.session import get_db
-from app.models import (Batch, CartonStockBalance, Document, GrnCarton, GrnCartonItem, GrnLineItem,
-                        LedgerMovement, Product, PutawayTask, ReceivingAudit,
-                        ReceivingVariance)
-from app.models.entities import utcnow
+from app.models import (Batch, CartonLocationMovement, CartonStockBalance, Document, GrnCarton,
+                        GrnCartonItem, GrnLineItem, InventoryLocationBalance, LedgerMovement,
+                        LocationMovement, Product, PutawayTask, ReceivingAudit,
+                        ReceivingVariance, Warehouse, WarehouseLocation)
+from app.models.entities import LabelPrintEvent, utcnow
 from app.services.ocr_service import extract_invoice, extract_text
 from app.services.storage_service import product_storage_letter, suggested_locations
 from app.services.receiving_service import (audit, carton_dict, lock_receiving,
-    new_expected_carton, reconcile_variance, verify_quantity)
+    basement_location, new_expected_carton, reconcile_variance, verify_quantity)
 from app.schemas.receiving import (PostGrn, CartonVerificationInput, CartonQuantityInput,
-    GrnLineVerificationInput, GrnCartonCountUpdate)
+    BulkCartonQuantityInput, GrnLineVerificationInput, GrnCartonCountUpdate)
 
 router = APIRouter()
+
+
+def _default_receiving_location(db: Session, letter: str | None = None) -> WarehouseLocation:
+    warehouse = db.scalar(select(Warehouse).where(Warehouse.active.is_(True)).order_by(Warehouse.id))
+    if warehouse is None:
+        raise HTTPException(409, "Create an active warehouse before receiving stock.")
+    location = basement_location(db, warehouse, letter)
+    if not location.active or location.level not in {"LOCATION", "MIXED"}:
+        raise HTTPException(409, "The Basement A–Z receiving location is inactive or misconfigured.")
+    return location
 
 @router.post("/api/v1/documents/extract")
 async def extract_document(file: UploadFile = File(...), db: Session = Depends(get_db)):
@@ -181,7 +192,25 @@ def get_grn_receiving(document_id: int, db: Session = Depends(get_db)):
             "verified": item.verified_quantity is not None, "matched": item.verified_quantity == item.expected_quantity,
             "storage_section": product_storage_letter(product), "unit": product.unit})
     cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document.id).order_by(GrnCarton.id)).all()
-    result = {**_summary(db, document), "lines": lines, "cartons": [carton_dict(db, carton) for carton in cartons]}
+    carton_ids = [carton.id for carton in cartons]
+    latest_print_events = {}
+    if carton_ids:
+        events = db.scalars(select(LabelPrintEvent).where(
+            LabelPrintEvent.carton_id.in_(carton_ids),
+        ).order_by(LabelPrintEvent.id.desc())).all()
+        for event in events:
+            latest_print_events.setdefault(event.carton_id, event)
+    carton_payloads = []
+    for carton in cartons:
+        payload = carton_dict(db, carton)
+        print_event = latest_print_events.get(carton.id)
+        payload.update({
+            "label_print_status": print_event.status if print_event else None,
+            "label_print_detail": print_event.detail if print_event else None,
+            "label_print_updated_at": print_event.updated_at.isoformat() if print_event and print_event.updated_at else None,
+        })
+        carton_payloads.append(payload)
+    result = {**_summary(db, document), "lines": lines, "cartons": carton_payloads}
     result["can_receive"] = document.status == "RECEIVING" and bool(lines) and len(cartons) == document.expected_cartons and all(l["verified"] for l in lines) and (document.carton_mode != "LINE" or all(c.quantity_verified_at is not None for c in cartons))
     return result
 
@@ -280,6 +309,47 @@ def verify_carton_quantity(document_id: int, carton_id: int, payload: CartonQuan
     return result
 
 
+@router.post("/api/v1/grn/{document_id}/cartons/bulk-verify")
+def bulk_verify_carton_quantities(document_id: int, payload: BulkCartonQuantityInput,
+                                  request: Request, db: Session = Depends(get_db)):
+    document = lock_receiving(db, document_id)
+    if document.carton_mode != "LINE":
+        raise HTTPException(409, "Bulk quantity verification is available for line-per-carton receipts only")
+
+    cartons = db.scalars(select(GrnCarton).where(
+        GrnCarton.document_id == document_id,
+    ).order_by(GrnCarton.id)).all()
+    pending = {carton.id: carton for carton in cartons if carton.quantity_verified_at is None}
+    submitted_ids = [item.carton_id for item in payload.items]
+    if len(submitted_ids) != len(set(submitted_ids)):
+        raise HTTPException(422, "Each carton can appear only once in a bulk verification")
+    if set(submitted_ids) != set(pending):
+        raise HTTPException(409, "Bulk verification must include every pending carton exactly once. Reload the GRN and try again.")
+
+    # Validate the full batch before mutating any carton. A single bad variance
+    # must never leave a partial bulk verification behind.
+    for item in payload.items:
+        carton = pending[item.carton_id]
+        if not item.physically_present and item.actual_quantity != 0:
+            raise HTTPException(422, f"{carton.carton_code}: a missing carton must have zero received quantity")
+        delta = item.actual_quantity - carton.expected_quantity
+        if (delta or not item.physically_present) and (
+            not item.acknowledge_variance or len(item.reason.strip()) < 3
+        ):
+            raise HTTPException(422, f"{carton.carton_code}: acknowledge the variance and enter a reason of at least 3 characters")
+
+    results = [
+        verify_quantity(
+            db, document, pending[item.carton_id], item.actual_quantity,
+            item.physically_present, item.acknowledge_variance, item.reason,
+            request.state.user.username,
+        )
+        for item in payload.items
+    ]
+    db.commit()
+    return {"verified_count": len(results), "cartons": results}
+
+
 @router.patch("/api/v1/grn/{document_id}/carton-count")
 def update_grn_carton_count(document_id: int, payload: GrnCartonCountUpdate, db: Session = Depends(get_db)):
     document = lock_receiving(db, document_id)
@@ -360,6 +430,7 @@ def receive_verified_grn(document_id: int, request: Request, db: Session = Depen
     if document.carton_mode == "MANUAL" and any(not any(i.carton_id == c.id for i in items) for c in cartons):
         raise HTTPException(409, "Assign verified contents to every scanned carton first")
     operator = request.state.user.username
+    carton_locations_recorded: set[int] = set()
     try:
         for line in lines:
             if line.verified_quantity:
@@ -369,13 +440,16 @@ def receive_verified_grn(document_id: int, request: Request, db: Session = Depen
                     # the complete batch until an authorized quality decision.
                     changes["quality_status"] = "QUARANTINED"
                 db.execute(update(Batch).where(Batch.id == line.batch_id).values(**changes))
-        # Each carton-content creates one receipt ledger and one pending putaway.
+        # Receipt stock is immediately available at the default Basement location.
         for item in items:
             if item.quantity <= 0:
                 continue
             line = db.get(GrnLineItem, item.grn_line_id)
             product = db.get(Product, line.product_id)
             carton = db.get(GrnCarton, item.carton_id)
+            basement = _default_receiving_location(
+                db, None if carton.mixed else product_storage_letter(product),
+            )
             carton_balance = db.scalar(select(CartonStockBalance).where(
                 CartonStockBalance.carton_id == carton.id,
                 CartonStockBalance.batch_id == line.batch_id,
@@ -384,24 +458,47 @@ def receive_verified_grn(document_id: int, request: Request, db: Session = Depen
                 db.add(CartonStockBalance(
                     carton_id=carton.id,
                     batch_id=line.batch_id,
-                    location_id=None,
+                    location_id=basement.id,
                     quantity=item.quantity,
                 ))
                 db.flush()
             else:
-                if carton_balance.location_id is not None:
-                    raise HTTPException(409, "Received carton stock already has a storage location")
+                if carton_balance.location_id not in (None, basement.id):
+                    raise HTTPException(409, "Received carton stock already has a different storage location")
+                carton_balance.location_id = basement.id
                 carton_balance.quantity += item.quantity
+            location_balance = db.scalar(select(InventoryLocationBalance).where(
+                InventoryLocationBalance.batch_id == line.batch_id,
+                InventoryLocationBalance.location_id == basement.id,
+            ))
+            if location_balance is None:
+                db.add(InventoryLocationBalance(batch_id=line.batch_id, location_id=basement.id,
+                                                quantity=item.quantity))
+            else:
+                location_balance.quantity += item.quantity
+            db.add(LocationMovement(batch_id=line.batch_id, to_location_id=basement.id,
+                quantity=item.quantity, movement_type="GRN_RECEIPT",
+                reference=f"GRN-{document_id:05d}/{carton.carton_code}",
+                reason="Automatically received into Basement storage",
+                created_by=operator))
             recommendation = suggested_locations(db, product.name, product.storage_section)
             db.add(PutawayTask(document_id=document_id, grn_line_id=line.id, batch_id=line.batch_id,
                                carton_id=carton.id, quantity=item.quantity, suggested_section=product_storage_letter(product),
-                               suggested_location_id=(recommendation["suggested_location"] or {}).get("id")))
+                               suggested_location_id=(recommendation["suggested_location"] or {}).get("id"),
+                               destination_location_id=basement.id, status="COMPLETED",
+                               confirmed_by=operator, completed_at=utcnow()))
+            carton.location_id = basement.id
+            carton.status = "STORED"
+            if carton.id not in carton_locations_recorded:
+                db.add(CartonLocationMovement(carton_id=carton.id, to_location_id=basement.id,
+                    reason="Automatically placed in Basement during GRN receipt", created_by=operator))
+                carton_locations_recorded.add(carton.id)
             db.add(LedgerMovement(transaction_id=f"GRN-{document_id}-CTN-{carton.id}-LINE-{line.id}",
                 product_id=line.product_id, batch_id=line.batch_id, quantity=item.quantity,
                 movement_type="GRN_RECEIPT", reference=f"GRN-{document_id:05d}/{carton.carton_code}",
                 reason=f"Actual receipt; operator {operator}; invoice {document.invoice_number}"[:240]))
         for carton in cartons:
-            if carton.physically_present is not False:
+            if carton.physically_present is not False and carton.location_id is None:
                 carton.status = "RECEIVED"
             if document.carton_mode == "MANUAL":
                 carton.quantity_verified_at = utcnow()

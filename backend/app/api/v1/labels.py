@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.models import Batch, Document, GrnCarton, GrnCartonItem, GrnLineItem, Product, RfidTag
 from app.models.entities import LabelPrintEvent
-from app.services.receiving_service import carton_dict, carton_payload
+from app.services.receiving_service import carton_dict
 from app.services.storage_service import product_storage_letter
 
 router = APIRouter(prefix="/api/v1", tags=["roll printer labels"])
@@ -41,7 +41,7 @@ def _carton_label(db: Session, carton_id: int) -> dict:
     return _versioned({
         "id": f"carton-{carton.id}", "carton_id": carton.id, "grn_id": document.id,
         "grn_number": f"GRN-{document.id:05d}", "invoice_number": document.invoice_number,
-        "carton_code": carton.carton_code, "qr_payload": carton_payload(carton),
+        "carton_code": carton.carton_code, "qr_payload": data["qr_payload"],
         # Deterministic reserved prefix for old cartons without a stored EPC;
         # newly-created carton EPCs are random persisted 96-bit values.
         "epc": carton.epc or f"CFE00000{carton.id:016X}",

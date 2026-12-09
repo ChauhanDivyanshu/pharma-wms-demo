@@ -4,10 +4,12 @@ import secrets
 from fastapi import HTTPException
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
-from app.models import (Batch, Document, GrnCarton, GrnCartonItem, GrnLineItem,
-                        Product, ReceivingAudit, ReceivingVariance)
+from app.models import (Batch, CartonLocationMovement, CartonStockBalance, Document,
+                        GrnCarton, GrnCartonItem, GrnLineItem, InventoryLocationBalance,
+                        LocationMovement, Product, PutawayTask, ReceivingAudit, StockReservation,
+                        ReceivingVariance, Warehouse, WarehouseLocation)
 from app.models.entities import utcnow
-from app.services.storage_service import product_storage_letter
+from app.services.storage_service import location_path, product_storage_letter
 
 
 def lock_receiving(db: Session, document_id: int) -> Document:
@@ -24,9 +26,287 @@ def lock_receiving(db: Session, document_id: int) -> Document:
     return db.get(Document, document_id)
 
 
-def carton_payload(carton: GrnCarton) -> str:
-    # Persisted numeric identity + unchanged carton reference. Reprints are stable.
-    return f"WMS:CARTON:{carton.id}"
+def carton_payload(carton: GrnCarton, document: Document | None = None,
+                   items: list[dict] | None = None, location_name: str | None = None) -> str:
+    # JSON remains directly readable by phone cameras; EPC remains a distinct,
+    # fixed-width RFID value and is included so a scan can identify both.
+    data = {
+        "type": "CARTON", "id": carton.id, "code": carton.carton_code,
+        "epc": carton.epc or f"CFE00000{carton.id:016X}",
+        "grn": f"GRN-{carton.document_id:05d}",
+        "invoice": (document.invoice_number if document else ""),
+        "items": [{"product": row["product"] or "", "code": row["product_code"] or "", "batch": row["batch"] or "",
+                   "expiry": row["expiry_date"], "qty": row["quantity"],
+                   "unit": row["unit"] or ""}
+                  for row in (items or [])],
+        "location": location_name or "Basement",
+    }
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":")).replace("|", "\\u007c")
+
+
+def _ensure_section_leaf(db: Session, warehouse: Warehouse, section: WarehouseLocation,
+                         prefix: str, letter: str) -> WarehouseLocation:
+    parent = section
+    for suffix, name, level in (
+        ("R01", "Rack 01", "RACK"), ("S01", "Shelf 01", "SHELF"),
+        ("B01", "Bin 01", "BIN"), ("L01", "Carton location", "LOCATION"),
+    ):
+        code = f"{warehouse.code}-{prefix}-{letter}-{suffix}"
+        location = db.scalar(select(WarehouseLocation).where(
+            WarehouseLocation.warehouse_id == warehouse.id, WarehouseLocation.code == code,
+        ))
+        if location is None:
+            display_name = f"Basement {letter} {name}" if prefix == "BSMT" else f"Ground Floor {letter} loose stock {name}"
+            location = WarehouseLocation(warehouse_id=warehouse.id, parent_id=parent.id,
+                code=code, name=display_name, level=level, active=True)
+            db.add(location)
+            db.flush()
+        parent = location
+    return parent
+
+
+def basement_location(db: Session, warehouse: Warehouse, letter: str | None = None) -> WarehouseLocation:
+    """Return the physical Basement location for one A–Z section (or mixed stock)."""
+    code = f"{warehouse.code}-BSMT"
+    floor = db.scalar(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id, WarehouseLocation.code == code,
+    ))
+    if floor is None:
+        floor = WarehouseLocation(warehouse_id=warehouse.id, code=code,
+                                  name="Basement", level="FLOOR", active=True)
+        db.add(floor)
+        db.flush()
+    elif floor.parent_id is None:
+        # Older installs used the Basement itself as a terminal MIXED location.
+        # Turn it into a floor so cartons can live in real, selectable sections.
+        floor.level = "FLOOR"
+        floor.name = "Basement"
+        floor.active = True
+        db.flush()
+    if letter is None:
+        code = f"{warehouse.code}-BSMT-MIXED"
+        mixed = db.scalar(select(WarehouseLocation).where(
+            WarehouseLocation.warehouse_id == warehouse.id, WarehouseLocation.code == code,
+        ))
+        if mixed is None:
+            mixed = WarehouseLocation(warehouse_id=warehouse.id, parent_id=floor.id,
+                code=code, name="Basement mixed cartons", level="MIXED", active=True)
+            db.add(mixed)
+            db.flush()
+        return mixed
+    normalized = letter.strip().upper()
+    if len(normalized) != 1 or normalized not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        return basement_location(db, warehouse, None)
+    section = db.scalar(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id,
+        WarehouseLocation.parent_id == floor.id,
+        WarehouseLocation.level == "SECTION",
+        WarehouseLocation.storage_letter == normalized,
+    ))
+    if section is None:
+        section = WarehouseLocation(warehouse_id=warehouse.id, parent_id=floor.id,
+            code=f"{warehouse.code}-BSMT-{normalized}", name=f"Section {normalized}",
+            level="SECTION", storage_letter=normalized, active=True)
+        db.add(section)
+        db.flush()
+    return _ensure_section_leaf(db, warehouse, section, "BSMT", normalized)
+
+
+def ensure_default_section_locations(db: Session, warehouse: Warehouse) -> None:
+    """Create selectable Basement and Ground Floor leaves for all letter sections."""
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        basement_location(db, warehouse, letter)
+    ground = db.scalar(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id,
+        WarehouseLocation.code == f"{warehouse.code}-GF",
+    ))
+    if ground is None:
+        ground = WarehouseLocation(warehouse_id=warehouse.id, code=f"{warehouse.code}-GF",
+                                   name="Ground Floor", level="FLOOR", active=True)
+        db.add(ground)
+        db.flush()
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        section = db.scalar(select(WarehouseLocation).where(
+            WarehouseLocation.warehouse_id == warehouse.id,
+            WarehouseLocation.parent_id == ground.id,
+            WarehouseLocation.level == "SECTION",
+            WarehouseLocation.storage_letter == letter,
+        ))
+        if section is None:
+            section = WarehouseLocation(warehouse_id=warehouse.id, parent_id=ground.id,
+                code=f"{warehouse.code}-GF-{letter}", name=f"Section {letter}",
+                level="SECTION", storage_letter=letter, active=True)
+            db.add(section)
+            db.flush()
+        _ensure_section_leaf(db, warehouse, section, "GF", letter)
+    db.flush()
+
+
+def migrate_pending_grn_putaway_to_basement(db: Session) -> int:
+    """Place legacy receipts into Basement A–Z sections and preserve stock totals."""
+    warehouse = db.scalar(select(Warehouse).where(Warehouse.active.is_(True)).order_by(Warehouse.id))
+    if warehouse is None:
+        return 0
+    ensure_default_section_locations(db, warehouse)
+    basement = db.scalar(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id, WarehouseLocation.code == f"{warehouse.code}-BSMT",
+    ))
+
+    def carton_destination(carton: GrnCarton | None, fallback_batch: Batch | None = None) -> WarehouseLocation:
+        letters: set[str | None] = set()
+        if carton:
+            rows = db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id == carton.id)).all()
+            for row in rows:
+                line = db.get(GrnLineItem, row.grn_line_id)
+                product = db.get(Product, line.product_id) if line else None
+                letters.add(product_storage_letter(product) if product else None)
+        if not letters and fallback_batch:
+            product = db.get(Product, fallback_batch.product_id)
+            letters.add(product_storage_letter(product) if product else None)
+        if len(letters) == 1 and None not in letters:
+            return basement_location(db, warehouse, next(iter(letters)))
+        return basement_location(db, warehouse, None)
+
+    tasks = db.scalars(select(PutawayTask).join(Document).where(
+        PutawayTask.status == "PENDING", Document.status == "POSTED",
+    ).order_by(PutawayTask.id)).all()
+    migrated = 0
+    for task in tasks:
+        batch = db.get(Batch, task.batch_id)
+        if batch is None:
+            continue
+        stock = db.scalar(select(CartonStockBalance).where(
+            CartonStockBalance.carton_id == task.carton_id,
+            CartonStockBalance.batch_id == task.batch_id,
+        )) if task.carton_id else None
+        carton = db.get(GrnCarton, task.carton_id) if task.carton_id else None
+        if stock and stock.location_id is not None:
+            destination = db.get(WarehouseLocation, stock.location_id)
+            if destination is None or not destination.active:
+                continue
+        else:
+            destination = carton_destination(db.get(GrnCarton, task.carton_id) if task.carton_id else None, batch)
+            if carton and carton.location_id not in (None, destination.id, basement.id if basement else None):
+                continue
+            located_quantity = db.scalar(select(func.coalesce(func.sum(
+                InventoryLocationBalance.quantity), 0)).where(
+                    InventoryLocationBalance.batch_id == batch.id,
+            )) or 0
+            if batch.quantity - located_quantity < task.quantity:
+                continue
+            balance = db.scalar(select(InventoryLocationBalance).where(
+                InventoryLocationBalance.batch_id == batch.id,
+                InventoryLocationBalance.location_id == destination.id,
+            ))
+            if balance is None:
+                db.add(InventoryLocationBalance(batch_id=batch.id, location_id=destination.id,
+                                                quantity=task.quantity))
+            else:
+                balance.quantity += task.quantity
+            db.add(LocationMovement(batch_id=batch.id, to_location_id=destination.id,
+                quantity=task.quantity, movement_type="GRN_RECEIPT",
+                reference=f"GRN-{task.document_id:05d}-TASK-{task.id}",
+                reason="Legacy received stock assigned to its Basement A–Z section",
+                created_by="system"))
+            if task.carton_id:
+                if stock is None:
+                    stock = CartonStockBalance(carton_id=task.carton_id, batch_id=batch.id,
+                                               location_id=destination.id, quantity=task.quantity)
+                    db.add(stock)
+                else:
+                    stock.location_id = destination.id
+
+        if carton:
+            if carton.location_id is None:
+                db.add(CartonLocationMovement(carton_id=carton.id,
+                    to_location_id=destination.id,
+                    reason="Legacy received carton assigned to its Basement A–Z section",
+                    created_by="system"))
+            carton.location_id = destination.id
+            carton.status = "STORED"
+        task.destination_location_id = destination.id
+        task.status = "COMPLETED"
+        task.confirmed_by = "system"
+        task.completed_at = utcnow()
+        migrated += 1
+    # Re-home stock already posted to the old, letter-less Basement root.
+    if basement is not None:
+        source_balances = db.scalars(select(InventoryLocationBalance).where(
+            InventoryLocationBalance.location_id == basement.id,
+            InventoryLocationBalance.quantity > 0,
+        )).all()
+        for source in source_balances:
+            batch = db.get(Batch, source.batch_id)
+            if batch is None:
+                continue
+            stock_rows = db.scalars(select(CartonStockBalance).where(
+                CartonStockBalance.batch_id == batch.id,
+                CartonStockBalance.location_id == basement.id,
+                CartonStockBalance.quantity > 0,
+            )).all()
+            allocations: dict[int, int] = {}
+            for stock in stock_rows:
+                carton = db.get(GrnCarton, stock.carton_id)
+                destination = carton_destination(carton, batch)
+                stock.location_id = destination.id
+                allocations[destination.id] = allocations.get(destination.id, 0) + stock.quantity
+                if carton and carton.location_id == basement.id:
+                    carton.location_id = destination.id
+                    db.add(CartonLocationMovement(carton_id=carton.id, from_location_id=basement.id,
+                        to_location_id=destination.id, reason="Assigned legacy Basement carton to its A–Z section",
+                        created_by="system"))
+            assigned_to_cartons = sum(allocations.values())
+            if assigned_to_cartons > source.quantity:
+                raise RuntimeError(f"Carton stock exceeds the Basement balance for batch {batch.id}; refusing an unsafe location migration.")
+            unassigned = source.quantity - assigned_to_cartons
+            product = db.get(Product, batch.product_id)
+            if unassigned:
+                destination = basement_location(db, warehouse, product_storage_letter(product) if product else None)
+                allocations[destination.id] = allocations.get(destination.id, 0) + unassigned
+            for reservation in db.scalars(select(StockReservation).where(
+                StockReservation.batch_id == batch.id,
+                StockReservation.location_id == basement.id,
+                StockReservation.status == "RESERVED",
+            )).all():
+                reserved_carton = db.get(GrnCarton, reservation.carton_id) if reservation.carton_id else None
+                reservation.location_id = carton_destination(
+                    reserved_carton, batch,
+                ).id if reserved_carton else basement_location(
+                    db, warehouse, product_storage_letter(product) if product else None,
+                ).id
+            for destination_id, quantity in allocations.items():
+                target = db.scalar(select(InventoryLocationBalance).where(
+                    InventoryLocationBalance.batch_id == batch.id,
+                    InventoryLocationBalance.location_id == destination_id,
+                ))
+                if target is None:
+                    db.add(InventoryLocationBalance(batch_id=batch.id, location_id=destination_id, quantity=quantity))
+                else:
+                    target.quantity += quantity
+                db.add(LocationMovement(batch_id=batch.id, from_location_id=basement.id,
+                    to_location_id=destination_id, quantity=quantity,
+                    movement_type="BSMT_SECTION_ASSIGN", reference=f"BATCH-{batch.id}",
+                    reason="Existing Basement stock assigned to its A–Z section", created_by="system"))
+            source.quantity = 0
+            product = db.get(Product, batch.product_id)
+            for task in db.scalars(select(PutawayTask).where(
+                PutawayTask.batch_id == batch.id,
+                PutawayTask.destination_location_id == basement.id,
+            )).all():
+                task_carton = db.get(GrnCarton, task.carton_id) if task.carton_id else None
+                task.destination_location_id = carton_destination(task_carton, batch).id
+
+        for carton in db.scalars(select(GrnCarton).where(GrnCarton.location_id == basement.id)).all():
+            destination = carton_destination(carton)
+            if destination.id == basement.id:
+                continue
+            carton.location_id = destination.id
+            db.add(CartonLocationMovement(carton_id=carton.id, from_location_id=basement.id,
+                to_location_id=destination.id, reason="Assigned legacy Basement carton to its A–Z section",
+                created_by="system"))
+            for task in db.scalars(select(PutawayTask).where(PutawayTask.carton_id == carton.id)).all():
+                task.destination_location_id = destination.id
+    return migrated
 
 
 def new_expected_carton(db: Session, document: Document, line: GrnLineItem) -> GrnCarton:
@@ -132,6 +412,18 @@ def carton_dict(db: Session, carton: GrnCarton) -> dict:
                       "expiry_date": item_batch.expiry_date.isoformat(), "quantity": row.quantity,
                       "unit": item_product.unit, "section": product_storage_letter(item_product)})
     verified = carton.quantity_verified_at is not None
+    document = db.get(Document, carton.document_id)
+    location = db.get(WarehouseLocation, carton.location_id) if carton.location_id else None
+    qr_location = "Basement mixed"
+    if location:
+        path = location_path(db, location)
+        floor = next((part.name for part in path if part.level == "FLOOR"), location.name)
+        letter = next((part.storage_letter for part in reversed(path) if part.level == "SECTION"), None)
+        qr_location = f"{floor} {letter}" if letter else floor
+    elif items:
+        letters = {item["section"] for item in items}
+        if len(letters) == 1 and None not in letters:
+            qr_location = f"Basement {next(iter(letters))}"
     return {
         "id": carton.id, "carton_code": carton.carton_code, "grn_line_id": carton.grn_line_id,
         "product": product.name if product else "Mixed / manual carton",
@@ -146,7 +438,7 @@ def carton_dict(db: Session, carton: GrnCarton) -> dict:
         "verified_by": carton.verified_by,
         "verified_at": carton.quantity_verified_at.isoformat() if verified else None,
         "reason": carton.verification_reason, "epc": carton.epc,
-        "qr_payload": carton_payload(carton), "items": items,
+        "qr_payload": carton_payload(carton, document, items, qr_location), "items": items,
     }
 
 

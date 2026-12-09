@@ -5,7 +5,7 @@
 const DEFAULT_PROFILE = Object.freeze({
   driver: "IDENTIUM_LEGACY_USB", widthMm: 100, heightMm: 25, gapMm: 2,
   printAreaHeightMm: 25, dpi: 203, offsetXMm: 0, offsetYMm: 0,
-  rollType: "RFID", template: "compact", darkness: 18, speed: 2,
+  rollType: "RFID", template: "compact", darkness: 20, speed: 2,
 });
 
 function finite(value, name, min, max) {
@@ -48,8 +48,8 @@ function validateJob(raw, profile) {
   const id = String(raw.id ?? "");
   if (!/^[a-zA-Z0-9:._-]{1,100}$/.test(id)) throw new Error("The print job needs a stable carton/tag ID.");
   const qrData = String(raw.qrData ?? "");
-  if (!/^[\x21-\x7e]{1,96}$/.test(qrData) || /[|"\\]/.test(qrData)) {
-    throw new Error("Use a compact, printable carton/tag reference of up to 96 ASCII characters for the QR.");
+  if (!/^[\x20-\x7e]{1,287}$/.test(qrData) || qrData.includes("|")) {
+    throw new Error("Use a printable JSON QR payload of up to 287 ASCII characters; command separators are not allowed.");
   }
   const productName = text(raw.productName);
   if (!productName) throw new Error("Product name is required on the label.");
@@ -79,7 +79,7 @@ function buildLayout(rawJob, rawProfile) {
   const margin = Math.max(4, Math.round(dpm));
   const gap = Math.max(4, Math.round(dpm));
   // Conservative byte-mode M capacity (the SDK auto-selects its QR version).
-  const capacity = [14, 26, 42, 62, 84, 106];
+  const capacity = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287];
   const version = capacity.findIndex((n) => job.qrData.length <= n) + 1;
   const modules = 17 + version * 4;
   const modulesWithQuietZone = modules + 8;

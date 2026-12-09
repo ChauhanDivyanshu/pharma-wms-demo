@@ -248,6 +248,7 @@ _ROUTES = (
     ("POST", r"^/api/v1/grn$", "grn.create"),
     ("POST", r"^/api/v1/grn/\d+/repair-cartons$", "grn.repair_cartons"),
     ("POST", r"^/api/v1/grn/\d+/cartons/\d+/verify$", "grn.verify_quantity"),
+    ("POST", r"^/api/v1/grn/\d+/cartons/bulk-verify$", "grn.verify_quantity"),
     ("PATCH", r"^/api/v1/grn/\d+/carton-count$", "grn.repair_cartons"),
     ("POST", r"^/api/v1/grn/\d+/cartons/verify$", "grn.verify_quantity"),
     ("POST", r"^/api/v1/grn/\d+/lines/\d+/verify$", "grn.verify_quantity"),

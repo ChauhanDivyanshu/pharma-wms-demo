@@ -545,7 +545,7 @@ def _create_location(client, warehouse_id, level, code, name, parent_id=None, st
 
 def _putaway_direct_grn(client, document_id, letter):
     _complete_line_grn(client, document_id, release=True)
-    task = next(item for item in client.get("/api/v1/storage/putaway").json() if item["document_id"] == document_id)
+    carton = client.get(f"/api/v1/grn/{document_id}").json()["cartons"][0]
     warehouse = client.get("/api/v1/warehouses").json()[0]
     locations = client.get(f"/api/v1/warehouses/{warehouse['id']}/locations").json()
     section = next(item for item in locations if item["level"] == "SECTION" and item["storage_letter"] == letter)
@@ -553,10 +553,9 @@ def _putaway_direct_grn(client, document_id, letter):
     rack = _create_location(client, warehouse["id"], "RACK", f"{code}-R", "Putaway rack", section["id"])
     shelf = _create_location(client, warehouse["id"], "SHELF", f"{code}-S", "Putaway shelf", rack["id"])
     storage_bin = _create_location(client, warehouse["id"], "BIN", f"{code}-B", "Putaway bin", shelf["id"])
-    result = client.post(
-        f"/api/v1/storage/putaway/{task['id']}/confirm",
-        json={"scanned_code": storage_bin["code"]},
-    )
+    result = client.post(f"/api/v1/storage/cartons/{carton['id']}/move", json={
+        "location_id": storage_bin["id"], "reason": "Move from Basement to alphabetical bin",
+    })
     assert result.status_code == 200, result.text
     return storage_bin
 
@@ -616,14 +615,14 @@ def test_verified_grn_putaway_scan_search_and_location_movement(client):
     rack = _create_location(client, warehouse["id"], "RACK", "PUT-A-R01", "Rack A", section_a["id"])
     shelf = _create_location(client, warehouse["id"], "SHELF", "PUT-A-R01-S01", "Shelf A", rack["id"])
     bin_a = _create_location(client, warehouse["id"], "BIN", "PUT-A-R01-S01-B01", "Bin A", shelf["id"])
-    task = client.get("/api/v1/storage/putaway").json()[0]
-    assert task["suggested_section"] == "A"
-    confirmed = client.post(
-        f"/api/v1/storage/putaway/{task['id']}/confirm",
-        json={"scanned_code": bin_a["code"]},
-    )
-    assert confirmed.status_code == 200, confirmed.text
-    assert confirmed.json()["location"]["storage_letter"] == "A"
+    assert not any(item["document_id"] == grn_id for item in client.get("/api/v1/storage/putaway").json())
+    basement = client.get(f"/api/v1/storage/cartons/{carton['id']}").json()["location"]
+    assert basement["name"] == "Basement"
+    moved_to_section = client.post(f"/api/v1/storage/cartons/{carton['id']}/move", json={
+        "location_id": bin_a["id"], "reason": "Move Basement carton to ground floor bin",
+    })
+    assert moved_to_section.status_code == 200, moved_to_section.text
+    assert moved_to_section.json()["location"]["storage_letter"] == "A"
     search = client.get("/api/v1/storage/search", params={"q": "PUTAWAY-BATCH-01"})
     assert search.status_code == 200
     assert search.json()[0]["locations"][0]["code"] == bin_a["code"]

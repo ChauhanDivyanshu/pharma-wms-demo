@@ -230,8 +230,8 @@ def search_storage(q: str = "", db: Session = Depends(get_db)):
     elif term.startswith("{"):
         try:
             payload = json.loads(term)
-            if payload.get("type") == "CARTON":
-                carton_id = int(payload.get("carton_id"))
+            if payload.get("type") in {"CARTON", "WMS_CARTON"}:
+                carton_id = int(payload.get("carton_id") or payload.get("id"))
         except (ValueError, TypeError, AttributeError):
             pass
     if carton_id is not None:
