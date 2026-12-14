@@ -2,7 +2,7 @@ import json
 import re
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.permission_catalogue import (
@@ -19,6 +19,7 @@ from app.models import (
     Role,
     RoleNavigation,
     RolePermission,
+    RbacMigration,
     User,
     UserRole,
 )
@@ -37,6 +38,17 @@ def _role_code(name: str) -> str:
     if normalized in {"super_admin", "superadministrator", "administrator", "admin"}:
         return SUPER_ADMIN_CODE
     return normalized or "custom_role"
+
+
+def _is_super_admin_role(role: Role) -> bool:
+    return bool(
+        role.is_system_role
+        and (
+            role.code == SUPER_ADMIN_CODE
+            or _role_code(role.name) == SUPER_ADMIN_CODE
+            or (role.code is not None and _role_code(role.code) == SUPER_ADMIN_CODE)
+        )
+    )
 
 
 def _json_object(value: dict | None) -> str:
@@ -112,7 +124,7 @@ def effective_permissions(db: Session, user: User) -> set[str]:
     if not roles:
         primary = db.get(Role, user.role_id)
         roles = [primary] if primary and primary.is_active else []
-    if any(role.code == SUPER_ADMIN_CODE for role in roles):
+    if any(_is_super_admin_role(role) for role in roles):
         return set(db.scalars(select(Permission.code).where(Permission.is_active.is_(True))).all())
     return set(db.scalars(
         select(Permission.code)
@@ -130,34 +142,21 @@ def effective_permissions(db: Session, user: User) -> set[str]:
 def role_navigation(db: Session, role_ids: set[int], permission_codes: set[str], is_super_admin: bool) -> dict[str, bool]:
     if is_super_admin:
         return {item["key"]: True for item in NAVIGATION}
-    enabled = set(db.scalars(
-        select(RoleNavigation.module_key).where(
-            RoleNavigation.role_id.in_(role_ids),
-            RoleNavigation.sidebar_visible.is_(True),
-        )
-    ).all()) if role_ids else set()
     return {
-        item["key"]: item["key"] in enabled and has_navigation_permission(item, permission_codes)
+        item["key"]: has_navigation_permission(item, permission_codes)
         for item in NAVIGATION
     }
 
 
 def is_super_admin(db: Session, user: User) -> bool:
-    return bool(db.scalar(
-        select(Role.id)
-        .join(UserRole, UserRole.role_id == Role.id)
-        .where(
-            UserRole.user_id == user.id,
-            Role.code == SUPER_ADMIN_CODE,
-            Role.is_system_role.is_(True),
-            Role.is_active.is_(True),
-        )
-    ) or (
-        (role := db.get(Role, user.role_id)) is not None
-        and role.code == SUPER_ADMIN_CODE
-        and role.is_system_role
-        and role.is_active
-    ))
+    roles = db.scalars(
+        select(Role).join(UserRole, UserRole.role_id == Role.id)
+        .where(UserRole.user_id == user.id, Role.is_active.is_(True))
+    ).all()
+    if not roles:
+        primary = db.get(Role, user.role_id)
+        roles = [primary] if primary and primary.is_active else []
+    return any(_is_super_admin_role(role) for role in roles)
 
 
 def bootstrap_rbac(db: Session, *, create_default_roles: bool = True) -> dict:
@@ -167,14 +166,15 @@ def bootstrap_rbac(db: Session, *, create_default_roles: bool = True) -> dict:
     roles = db.scalars(select(Role).order_by(Role.id)).all()
     codes_seen: set[str] = set()
     for role in roles:
-        code = _role_code(role.name)
-        if role.code and role.code not in codes_seen:
-            code = role.code
-        elif code in codes_seen:
+        name_code = _role_code(role.name)
+        stored_code = _role_code(role.code) if role.code else ""
+        admin_alias = name_code == SUPER_ADMIN_CODE or stored_code == SUPER_ADMIN_CODE
+        code = SUPER_ADMIN_CODE if admin_alias else (role.code or name_code)
+        if code in codes_seen:
             code = f"{code}_{role.id}"
         role.code = code
         role.display_name = role.display_name or role.name
-        role.is_system_role = role.is_system_role or code == SUPER_ADMIN_CODE
+        role.is_system_role = role.is_system_role or admin_alias or code == SUPER_ADMIN_CODE
         role.is_active = bool(role.is_active)
         codes_seen.add(code)
     db.flush()
@@ -196,15 +196,46 @@ def bootstrap_rbac(db: Session, *, create_default_roles: bool = True) -> dict:
                 db.flush()
 
     roles = db.scalars(select(Role).order_by(Role.id)).all()
+    accountant_role = next((role for role in roles if role.code == "accountant"), None)
+    if accountant_role is not None and db.get(RbacMigration, "accountant-minimal-access-v1") is None:
+        expected = set(DEFAULT_ROLE_GRANTS["accountant"])
+        previous = permissions_for_role(db, accountant_role.id)
+        if previous != expected:
+            db.execute(delete(RolePermission).where(RolePermission.role_id == accountant_role.id))
+            db.add_all([
+                RolePermission(role_id=accountant_role.id, permission_id=permission_ids[code])
+                for code in sorted(expected)
+            ])
+            accountant_role.permissions = json.dumps(sorted(expected))
+            affected_users = db.scalars(
+                select(User).outerjoin(UserRole, UserRole.user_id == User.id)
+                .where(or_(User.role_id == accountant_role.id, UserRole.role_id == accountant_role.id))
+                .distinct()
+            ).all()
+            for user in affected_users:
+                user.authorization_version = int(user.authorization_version or 1) + 1
+        else:
+            affected_users = []
+        db.add(RbacMigration(
+            version="accountant-minimal-access-v1",
+            report_json=json.dumps({
+                "role_code": "accountant",
+                "previous_permissions": sorted(previous),
+                "applied_permissions": sorted(expected),
+                "affected_users": len(affected_users),
+            }, sort_keys=True),
+        ))
+        db.flush()
+
     unknown_legacy: dict[str, list[str]] = {}
     for role in roles:
         code = role.code or _role_code(role.name)
-        if code == SUPER_ADMIN_CODE:
+        if _is_super_admin_role(role):
             role.is_system_role = True
         linked_count = int(db.scalar(select(func.count(RolePermission.id)).where(
             RolePermission.role_id == role.id,
         )) or 0)
-        if code == SUPER_ADMIN_CODE:
+        if _is_super_admin_role(role):
             linked_permission_ids = set(db.scalars(
                 select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
             ).all())
@@ -247,7 +278,7 @@ def bootstrap_rbac(db: Session, *, create_default_roles: bool = True) -> dict:
     for role in roles:
         grants = (
             set(permission_ids)
-            if role.code == SUPER_ADMIN_CODE
+            if _is_super_admin_role(role)
             else permissions_for_role(db, role.id)
         )
         navigation_rows = {
@@ -257,7 +288,7 @@ def bootstrap_rbac(db: Session, *, create_default_roles: bool = True) -> dict:
             )).all()
         }
         current_navigation = set(navigation_rows)
-        if role.code == SUPER_ADMIN_CODE:
+        if _is_super_admin_role(role):
             for row in navigation_rows.values():
                 row.sidebar_visible = True
         for item in NAVIGATION:

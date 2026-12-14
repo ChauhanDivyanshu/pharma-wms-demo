@@ -12,6 +12,12 @@ class SalesOrderLineInput(SalesInput):
     product_id: StrictInt = Field(gt=0)
     quantity: StrictInt = Field(gt=0)
     batch_constraint: str | None = Field(default=None, max_length=60)
+    hsn_snapshot: str = Field(default="", max_length=30)
+    mrp_paise: StrictInt = Field(default=0, ge=0)
+    rate_paise: StrictInt = Field(default=0, ge=0)
+    discount_bps: StrictInt = Field(default=0, ge=0, le=10000)
+    cgst_bps: StrictInt = Field(default=0, ge=0, le=10000)
+    sgst_bps: StrictInt = Field(default=0, ge=0, le=10000)
 
 
 class SalesOrderCreate(SalesInput):
@@ -90,3 +96,30 @@ class SalesScanResolveInput(SalesInput):
     reservation_id: StrictInt = Field(gt=0)
     epc: str = Field(min_length=1, max_length=64)
     expected_order_version: StrictInt = Field(ge=1)
+
+
+class SalesHandheldSubmitLine(SalesInput):
+    reservation_id: StrictInt = Field(gt=0)
+    actual_quantity: StrictInt = Field(ge=0)
+    scanned_epc: str | None = Field(default=None, max_length=64)
+
+
+class SalesHandheldSubmitInput(SalesInput):
+    client_operation_id: str = Field(min_length=8, max_length=120)
+    expected_order_version: StrictInt = Field(ge=1)
+    device_id: str = Field(min_length=1, max_length=80)
+    lines: list[SalesHandheldSubmitLine] = Field(min_length=1, max_length=500)
+
+
+class SalesHandheldPickInput(SalesInput):
+    client_event_id: str = Field(min_length=8, max_length=120)
+    expected_order_version: StrictInt = Field(ge=1)
+    device_id: str = Field(min_length=1, max_length=80)
+    lines: list[SalesHandheldSubmitLine] = Field(default_factory=list, max_length=500)
+    verified_zero_stock_line_ids: list[StrictInt] = Field(default_factory=list, max_length=500)
+
+
+class SalesInvoiceIssueInput(SalesInput):
+    client_operation_id: str = Field(min_length=8, max_length=120)
+    expected_order_version: StrictInt = Field(ge=1)
+    invoice_number: str = Field(min_length=1, max_length=80)

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.rbac import effective_permissions, role_navigation, write_audit
+from app.core.rbac import effective_permissions, is_super_admin, role_navigation, write_audit
 from app.core.security import (
     ACCESS_TOKEN_MINUTES,
     REFRESH_TOKEN_DAYS,
@@ -52,11 +52,11 @@ def serialize_auth_user(db: Session, user: User) -> dict:
         .order_by(Role.name)
     ).all()
     if not roles:
-        primary = next((role for role in roles if role.id == user.role_id), roles[0] if roles else None)
+        primary = db.get(Role, user.role_id)
         roles = [primary] if primary and primary.is_active else []
     permissions = effective_permissions(db, user)
     role_ids = {role.id for role in roles}
-    super_admin = any(role.code == "super_admin" and role.is_system_role for role in roles)
+    super_admin = is_super_admin(db, user)
     visible_navigation = role_navigation(db, role_ids, permissions, super_admin)
     primary = db.get(Role, user.role_id)
     return {

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from app.core.demo_accounts import configured_demo_password, demo_mode_enabled
 from app.core.security import hash_password
 from app.core.rbac import bootstrap_rbac
-from app.models import Batch, Customer, LedgerMovement, InventoryLocationBalance, LocationMovement, Product, RbacMigration, Role, Supplier, User, Warehouse, WarehouseLocation
+from app.models import Batch, Customer, LedgerMovement, InventoryLocationBalance, LocationMovement, Product, RbacMigration, Role, SalesOrder, SalesOrderLine, Supplier, User, Warehouse, WarehouseLocation
 from app.services.ocr_service import KNOWN_PRODUCTS
 
 def seed_demo(db: Session):
@@ -147,6 +147,54 @@ def seed_demo(db: Session):
                 db.add(model(code=code, name=name, email=email, address="Fictional demo contact"))
 
     db.flush()
+    if demo_mode_enabled():
+        picker_product = db.scalar(select(Product).where(Product.code == "DEMO-PICK-EYEDROP"))
+        if picker_product is None:
+            picker_product = Product(
+                code="DEMO-PICK-EYEDROP", name="DEMO EYE DROP 10X10",
+                hsn="30049099", pack="10X10", manufacturer="Care Formulation Labs",
+                unit="pack", mrp_paise=8625, selling_price_paise=1400,
+                storage_section="D",
+            )
+            db.add(picker_product)
+            db.flush()
+        picker_batch = db.scalar(select(Batch).where(
+            Batch.product_id == picker_product.id,
+            Batch.batch_number == "DEMO-HH-LOT-06",
+        ))
+        if picker_batch is None:
+            picker_batch = Batch(
+                product_id=picker_product.id, batch_number="DEMO-HH-LOT-06",
+                expiry_date=date.today() + timedelta(days=700), quantity=6,
+                quality_status="RELEASED", location="WH01-GF-Z01-R01-B01",
+            )
+            db.add(picker_batch)
+            db.flush()
+        demo_order = db.scalar(select(SalesOrder).where(
+            SalesOrder.order_number == "DEMO-SO-PICK-001",
+        ))
+        if demo_order is None:
+            demo_customer = db.scalar(select(Customer).where(Customer.code == "CUS-DEMO-01"))
+            demo_order = SalesOrder(
+                order_number="DEMO-SO-PICK-001", document_number="DEMO-CH-001",
+                customer_id=demo_customer.id if demo_customer else None,
+                customer_name=demo_customer.name if demo_customer else "Aarogya Demo Pharmacy",
+                customer_address_snapshot=demo_customer.address if demo_customer else "Fictional demo contact",
+                document_date=date.today(), warehouse_id=warehouse.id,
+                allocation_strategy="FEFO", status="DRAFT", source_type="OCR",
+                reference="DEMO-HANDHELD-PICK", remarks="Demo only: requested 10, eligible stock 6; reserve and verify a shortage.",
+            )
+            db.add(demo_order)
+            db.flush()
+            db.add(SalesOrderLine(
+                order_id=demo_order.id, product_id=picker_product.id, quantity=10,
+                line_number=1, product_code_snapshot=picker_product.code,
+                product_name_snapshot=picker_product.name, pack_snapshot=picker_product.pack,
+                batch_constraint=picker_batch.batch_number, hsn_snapshot=picker_product.hsn,
+                mrp_paise=8625, rate_paise=1400, discount_bps=0,
+                cgst_bps=250, sgst_bps=250,
+            ))
+
     for batch in db.scalars(select(Batch).where(Batch.quantity > 0)).all():
         has_receipt = db.scalar(select(LedgerMovement.id).where(
             LedgerMovement.batch_id == batch.id,
@@ -218,4 +266,20 @@ def seed_demo(db: Session):
             role_id=roles["Super Admin"].id,
         ))
     bootstrap_rbac(db)
+    if demo_mode_enabled():
+        demo_password = configured_demo_password()
+        if demo_password:
+            for username, display_name, role_code in (
+                ("picker", "Demo Handheld Picker", "picking_operator"),
+                ("accountant", "Demo Accountant", "accountant"),
+            ):
+                existing_user = db.scalar(select(User).where(User.username == username))
+                demo_role = db.scalar(select(Role).where(Role.code == role_code))
+                if existing_user is None and demo_role is not None:
+                    db.add(User(
+                        username=username,
+                        password_hash=hash_password(demo_password),
+                        display_name=display_name,
+                        role_id=demo_role.id,
+                    ))
     db.commit()

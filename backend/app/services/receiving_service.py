@@ -109,11 +109,11 @@ def basement_location(db: Session, warehouse: Warehouse, letter: str | None = No
             level="SECTION", storage_letter=normalized, active=True)
         db.add(section)
         db.flush()
-    return _ensure_section_leaf(db, warehouse, section, "BSMT", normalized)
+    return section
 
 
 def ensure_default_section_locations(db: Session, warehouse: Warehouse) -> None:
-    """Create selectable Basement and Ground Floor leaves for all letter sections."""
+    """Create Basement letter sections and Ground Floor loose-stock locations."""
     for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
         basement_location(db, warehouse, letter)
     ground = db.scalar(select(WarehouseLocation).where(
@@ -142,12 +142,83 @@ def ensure_default_section_locations(db: Session, warehouse: Warehouse) -> None:
     db.flush()
 
 
+def _simplify_basement_hierarchy(db: Session, warehouse: Warehouse) -> None:
+    """Move legacy Basement rack-tree stock to its letter section and retire the tree."""
+    sections = db.scalars(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id,
+        WarehouseLocation.level == "SECTION",
+        WarehouseLocation.active.is_(True),
+    )).all()
+    all_locations = db.scalars(select(WarehouseLocation).where(
+        WarehouseLocation.warehouse_id == warehouse.id,
+    )).all()
+    by_id = {item.id: item for item in all_locations}
+    for section in sections:
+        ancestors = location_path(db, section)
+        if not ancestors or ancestors[0].code != f"{warehouse.code}-BSMT":
+            continue
+        descendants = {section.id}
+        changed = True
+        while changed:
+            changed = False
+            for location in all_locations:
+                if location.parent_id in descendants and location.id not in descendants:
+                    descendants.add(location.id)
+                    changed = True
+        old_children = [by_id[item_id] for item_id in descendants if item_id != section.id]
+        if not old_children:
+            continue
+        old_ids = {item.id for item in old_children}
+        for balance in db.scalars(select(InventoryLocationBalance).where(
+            InventoryLocationBalance.location_id.in_(old_ids),
+        )).all():
+            source_id = balance.location_id
+            moved_quantity = balance.quantity
+            target = db.scalar(select(InventoryLocationBalance).where(
+                InventoryLocationBalance.batch_id == balance.batch_id,
+                InventoryLocationBalance.location_id == section.id,
+            ))
+            if target is None:
+                balance.location_id = section.id
+            else:
+                target.quantity += balance.quantity
+                balance.quantity = 0
+            if moved_quantity > 0:
+                batch = db.get(Batch, balance.batch_id)
+                if batch:
+                    batch.location = section.code
+                db.add(LocationMovement(batch_id=balance.batch_id, from_location_id=source_id,
+                    to_location_id=section.id, quantity=moved_quantity,
+                    movement_type="BSMT_SECTION_SIMPLIFY", reference=section.code,
+                    reason="Basement stock moved to its alphabetic section", created_by="system"))
+        for stock in db.scalars(select(CartonStockBalance).where(
+            CartonStockBalance.location_id.in_(old_ids),
+        )).all():
+            stock.location_id = section.id
+        for carton in db.scalars(select(GrnCarton).where(GrnCarton.location_id.in_(old_ids))).all():
+            previous_id = carton.location_id
+            carton.location_id = section.id
+            db.add(CartonLocationMovement(carton_id=carton.id, from_location_id=previous_id,
+                to_location_id=section.id, reason="Basement carton location simplified to its section",
+                created_by="system"))
+        db.execute(update(StockReservation).where(
+            StockReservation.location_id.in_(old_ids), StockReservation.status == "RESERVED",
+        ).values(location_id=section.id))
+        db.execute(update(PutawayTask).where(
+            PutawayTask.destination_location_id.in_(old_ids),
+        ).values(destination_location_id=section.id))
+        for child in old_children:
+            child.active = False
+    db.flush()
+
+
 def migrate_pending_grn_putaway_to_basement(db: Session) -> int:
     """Place legacy receipts into Basement A–Z sections and preserve stock totals."""
     warehouse = db.scalar(select(Warehouse).where(Warehouse.active.is_(True)).order_by(Warehouse.id))
     if warehouse is None:
         return 0
     ensure_default_section_locations(db, warehouse)
+    _simplify_basement_hierarchy(db, warehouse)
     basement = db.scalar(select(WarehouseLocation).where(
         WarehouseLocation.warehouse_id == warehouse.id, WarehouseLocation.code == f"{warehouse.code}-BSMT",
     ))

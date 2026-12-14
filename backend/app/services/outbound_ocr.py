@@ -226,9 +226,7 @@ def _table_columns(lines: list[list[PositionedWord]]) -> tuple[float, dict[str, 
             continue
         ordered = sorted(
             (columns[name], name)
-            for name in ("serial", "hsn", "product", "pack", "batch", "manufacturer",
-                         "manufacturing_date", "expiry", "quantity")
-            if name in columns
+            for name in columns
         )
         if any(left[0] >= right[0] for left, right in zip(ordered, ordered[1:])):
             continue
@@ -344,6 +342,14 @@ def _parse_positioned_rows(pages: list[ChallanPage]) -> list[dict[str, Any]]:
                 "batch_constraint": _cell_text(row_words, "batch", columns) or None,
                 "expiry": _cell_text(row_words, "expiry", columns),
                 "quantity": quantity,
+                "mrp": _cell_text(row_words, "mrp", columns),
+                "rate": _cell_text(row_words, "rate", columns),
+                "discount": _cell_text(row_words, "financial_dis", columns) or _cell_text(row_words, "financial_discount", columns),
+                "cgst": _cell_text(row_words, "financial_cgst", columns),
+                "sgst": _cell_text(row_words, "financial_sgst", columns),
+                "gst_value": _cell_text(row_words, "financial_gst", columns),
+                "value": _cell_text(row_words, "financial_value", columns),
+                "amount": _cell_text(row_words, "financial_amount", columns),
                 "quantity_unit": quantity_unit,
                 "source_page": page.number,
                 "source_text": " ".join(word.text for word in sorted(row_words, key=lambda item: item.x0))[:500],

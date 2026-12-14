@@ -19,6 +19,12 @@ _ADDITIVE_COLUMNS = {
     "batches": {
         "manufacturing_date": "DATE",
     },
+    "rfid_tags": {
+        "tag_type": "VARCHAR(20) NOT NULL DEFAULT 'CARTON'",
+        "quantity": "INTEGER NOT NULL DEFAULT 0",
+        "location_id": "INTEGER REFERENCES warehouse_locations(id)",
+        "source_carton_id": "INTEGER REFERENCES grn_cartons(id)",
+    },
     "sales_orders": {
         "allocation_strategy": "VARCHAR(8) NOT NULL DEFAULT 'FEFO'",
         "document_number": "VARCHAR(60) NOT NULL DEFAULT ''",
@@ -34,6 +40,11 @@ _ADDITIVE_COLUMNS = {
         "created_by": "INTEGER REFERENCES users(id)",
         "updated_by": "INTEGER REFERENCES users(id)",
         "updated_at": "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+        "billing_status": "VARCHAR(16) NOT NULL DEFAULT 'PENDING'",
+        "invoice_number": "VARCHAR(80) NOT NULL DEFAULT ''",
+        "invoice_snapshot_json": "TEXT NOT NULL DEFAULT '{}'",
+        "billed_by": "VARCHAR(80) NOT NULL DEFAULT ''",
+        "billed_at": "TIMESTAMP",
     },
     "sales_order_lines": {
         "line_number": "INTEGER NOT NULL DEFAULT 1",
@@ -41,6 +52,12 @@ _ADDITIVE_COLUMNS = {
         "product_name_snapshot": "VARCHAR(180) NOT NULL DEFAULT ''",
         "pack_snapshot": "VARCHAR(60) NOT NULL DEFAULT ''",
         "batch_constraint": "VARCHAR(60)",
+        "hsn_snapshot": "VARCHAR(30) NOT NULL DEFAULT ''",
+        "mrp_paise": "INTEGER NOT NULL DEFAULT 0",
+        "rate_paise": "INTEGER NOT NULL DEFAULT 0",
+        "discount_bps": "INTEGER NOT NULL DEFAULT 0",
+        "cgst_bps": "INTEGER NOT NULL DEFAULT 0",
+        "sgst_bps": "INTEGER NOT NULL DEFAULT 0",
     },
     "documents": {
         "expected_cartons": "INTEGER NOT NULL DEFAULT 0",

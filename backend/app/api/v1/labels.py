@@ -69,10 +69,12 @@ def tag_label(tag_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "RFID tag not found")
     product, batch = db.get(Product, tag.product_id), db.get(Batch, tag.batch_id)
     return _versioned({"id": f"tag-{tag.id}", "tag_id": tag.id, "epc": tag.epc,
-            "qr_payload": tag.epc, "carton_code": tag.carton_code,
+            "qr_payload": tag.qr_payload or tag.epc,
+            "carton_code": f"ITEM-{tag.id:06d}" if tag.tag_type == "LOOSE_ITEM" else (tag.carton_code or f"ITEM-{tag.id:06d}"),
+            "source_carton_code": tag.carton_code if tag.tag_type == "LOOSE_ITEM" else None,
             "product_name": product.name, "product_code": product.code,
             "batch_number": batch.batch_number, "expiry_date": batch.expiry_date.isoformat(),
-            "quantity": None, "actual_quantity": None, "unit": product.unit,
+            "quantity": tag.quantity or None, "actual_quantity": tag.quantity or None, "unit": product.unit,
             "storage_section": product_storage_letter(product),
             "company": "CARE FORMULATION LABS PVT. LTD."})
 

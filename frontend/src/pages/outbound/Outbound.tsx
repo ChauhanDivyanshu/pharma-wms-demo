@@ -18,6 +18,12 @@ type ReviewLine = {
   serial: number;
   product_id: string;
   quantity: string;
+  hsn: string;
+  mrp: string;
+  rate: string;
+  discount: string;
+  cgst: string;
+  sgst: string;
   product_name: string;
   pack: string;
   batch_constraint: string;
@@ -55,6 +61,8 @@ type DispatchValidation = {
 const newId = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 const humanStatus = (status: string) => status === "DISPATCHED" ? "Dispatch to Party" : status.replaceAll("_", " ");
 const positiveInteger = (value: string) => /^[1-9]\d*$/.test(value);
+const moneyPaise = (value: string) => Math.max(0, Math.round((Number(value.replace(/,/g, "")) || 0) * 100));
+const percentBps = (value: string) => Math.min(10000, Math.max(0, Math.round((Number(value.replace("%", "")) || 0) * 100)));
 const reviewLineKey = (line: ReviewLine) => `${line.serial}|${line.batch_constraint}|${line.product_name}`;
 
 function combineUploadedDocuments(results: Array<{file: File; upload: SalesDocumentUpload}>): UploadBundle {
@@ -118,6 +126,14 @@ function combineUploadedDocuments(results: Array<{file: File; upload: SalesDocum
         expiry: existing.expiry || line.expiry,
         quantity: existing.quantity ?? line.quantity,
         quantity_unit: existing.quantity_unit || line.quantity_unit,
+        mrp: existing.mrp || line.mrp,
+        rate: existing.rate || line.rate,
+        discount: existing.discount || line.discount,
+        cgst: existing.cgst || line.cgst,
+        sgst: existing.sgst || line.sgst,
+        gst_value: existing.gst_value || line.gst_value,
+        value: existing.value || line.value,
+        amount: existing.amount || line.amount,
         product_candidates: candidates,
         suggested_product_id: candidates.length === 1 && suggestedIds.length === 1 ? suggestedIds[0] : null,
         match_status: candidates.length === 1 && suggestedIds.length === 1
@@ -178,6 +194,9 @@ export function Outbound() {
   const [productSearch, setProductSearch] = useState<Record<string, string>>({});
   const [pickAmounts, setPickAmounts] = useState<Record<number, string>>({});
   const [pickReasons, setPickReasons] = useState<Record<number, string>>({});
+  const [cancelTarget, setCancelTarget] = useState<SalesOrder | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelReturnAcknowledged, setCancelReturnAcknowledged] = useState(false);
   const [filters, setFilters] = useState<OrderFilters>({
     search: "", status: "", source: "", date_from: "", date_to: "",
   });
@@ -266,6 +285,12 @@ export function Outbound() {
         serial: line.serial,
         product_id: line.suggested_product_id ? String(line.suggested_product_id) : "",
         quantity: line.quantity === null ? "" : String(line.quantity),
+        hsn: line.hsn || "",
+        mrp: line.mrp || "",
+        rate: line.rate || "",
+        discount: line.discount || "",
+        cgst: line.cgst || "",
+        sgst: line.sgst || "",
         product_name: line.product_name,
         pack: line.pack || "",
         batch_constraint: line.batch_constraint || "",
@@ -304,6 +329,12 @@ export function Outbound() {
           product_name_snapshot: line.product_name.trim(),
           pack_snapshot: line.pack.trim(),
           batch_constraint: line.batch_constraint.trim() || null,
+          hsn_snapshot: line.hsn.trim(),
+          mrp_paise: moneyPaise(line.mrp),
+          rate_paise: moneyPaise(line.rate),
+          discount_bps: percentBps(line.discount),
+          cgst_bps: percentBps(line.cgst),
+          sgst_bps: percentBps(line.sgst),
         })),
       };
       const created = (await api.post<SalesOrder>(
@@ -315,14 +346,18 @@ export function Outbound() {
           `/sales/orders/${created.id}/reserve`,
           {client_operation_id: newId(), expected_order_version: created.version},
         )).data;
-        return {order: reserved, reservationError: ""};
+        const short = (reserved as SalesOrder & {shortages?: Array<{product: string; shortage: number}>}).shortages || [];
+        const shortageMessage = short.length
+          ? ` Partial stock: ${short.map(item => `${item.product} short ${item.shortage}`).join(", ")}. Available quantities can still be picked.`
+          : "";
+        return {order: reserved, reservationError: shortageMessage};
       } catch (error) {
         return {order: created, reservationError: errorMessage(error)};
       }
     },
     onSuccess: async ({order, reservationError}) => {
       setNotice(reservationError
-        ? `Order ${order.document_number} was saved, but stock reservation failed: ${reservationError}`
+        ? `Order ${order.document_number} created. ${reservationError}`
         : `Order ${order.document_number} created and stock reserved. Begin picking its allocations.`);
       setSelectedOrderId(order.id);
       await invalidateSales(order.id);
@@ -506,14 +541,9 @@ export function Outbound() {
   };
 
   const handleCancel = (order: SalesOrder) => {
-    const reason = window.prompt("Cancellation reason");
-    if (!reason?.trim()) return;
-    const hasPicks = order.picked_quantity > 0;
-    const acknowledged = !hasPicks || window.confirm(
-      "A physical return/unpick has been completed and acknowledged?",
-    );
-    if (!acknowledged) return;
-    cancel.mutate({order, reason: reason.trim(), physicalReturnAcknowledged: hasPicks});
+    setCancelTarget(order);
+    setCancelReason("");
+    setCancelReturnAcknowledged(order.picked_quantity === 0);
   };
 
   const handleDispatch = (order: SalesOrder) => {
@@ -544,7 +574,7 @@ export function Outbound() {
 
   if (selectedOrderId !== null) {
     return (
-      <section className="content">
+      <section className="content outbound-order-detail">
         <PageTitle eyebrow="OUTBOUND · PICKING & DISPATCH" title="Sales order detail" caption="Picks persist on the server; inventory changes only on final dispatch." />
         <button className="button light outbound-back" onClick={() => setSelectedOrderId(null)}><ArrowLeft size={15}/> Back to order register</button>
         {detail.isError && <Notice error="The sales order could not be loaded. Refresh and try again."/>}
@@ -612,6 +642,7 @@ export function Outbound() {
                     <div className="outbound-line-counts">
                       <span>Required <b>{line.quantity}</b></span>
                       <span>Allocated <b>{line.allocated_quantity}</b></span>
+                      {Boolean(line.shortage_quantity) && <span className="outbound-shortage">Short <b>{line.shortage_quantity}</b></span>}
                       <span>Picked <b>{line.picked_quantity}</b></span>
                     </div>
                   </div>
@@ -725,6 +756,7 @@ export function Outbound() {
             </article>
           </>
         )}
+        {cancelTarget && <div className="printer-modal-backdrop" onMouseDown={event => {if (event.target === event.currentTarget) setCancelTarget(null);}}><section className="card pad outbound-cancel-dialog" role="dialog" aria-modal="true" aria-labelledby="cancel-order-title"><h2 id="cancel-order-title">Cancel order {cancelTarget.document_number}?</h2><p>Active reservations will be released. Any recorded picks need physical return confirmation.</p><label>Reason<textarea value={cancelReason} onChange={event => setCancelReason(event.target.value)} minLength={3} maxLength={500} rows={3}/></label>{cancelTarget.picked_quantity > 0 && <label className="outbound-cancel-ack"><input type="checkbox" checked={cancelReturnAcknowledged} onChange={event => setCancelReturnAcknowledged(event.target.checked)}/> I confirm picked goods have been physically returned and reconciled.</label>}<div className="outbound-order-actions"><button className="button light" onClick={() => setCancelTarget(null)} disabled={cancel.isPending}>Keep order</button><button className="button danger" disabled={cancel.isPending || cancelReason.trim().length < 3 || (cancelTarget.picked_quantity > 0 && !cancelReturnAcknowledged)} onClick={() => cancel.mutate({order: cancelTarget, reason: cancelReason.trim(), physicalReturnAcknowledged: cancelTarget.picked_quantity > 0}, {onSuccess: () => setCancelTarget(null)})}>{cancel.isPending ? "Cancelling…" : "Confirm cancellation"}</button></div>{cancel.isError && <Notice error={errorMessage(cancel.error)}/>}</section></div>}
         {notice && <div className={notice.startsWith("Unable") || notice.startsWith("Request") || notice.includes("could not") ? "notice error" : "notice"}>{notice}</div>}
       </section>
     );
@@ -770,7 +802,7 @@ export function Outbound() {
             {productMatchQueries.some(query => query.isError) && <Notice error="A product lookup failed. Retry the product search before creating the order."/>}
             <div className="outbound-review-table-wrap">
               <table className="data-table outbound-review-table">
-                <thead><tr><th>S.No.</th><th>Product on document</th><th>Pack</th><th>Manufacturer</th><th>Batch</th><th>Mfg.</th><th>Expiry</th><th>Qty</th><th>Product match</th></tr></thead>
+                <thead><tr><th>S.No.</th><th>Product on document</th><th>Pack</th><th>Manufacturer</th><th>Batch</th><th>Mfg.</th><th>Expiry</th><th>Qty</th><th>HSN</th><th>MRP</th><th>Rate</th><th>Dis %</th><th>CGST %</th><th>SGST %</th><th>Product match</th></tr></thead>
                 <tbody>{reviewLines.map((line, index) => {
                 const key = reviewLineKey(line);
                   const options = [...new Map([
@@ -788,6 +820,12 @@ export function Outbound() {
                       <td>{line.manufacturing_date || "—"}</td>
                       <td>{line.expiry || "—"}</td>
                       <td>{line.quantity || "—"}</td>
+                      <td><input aria-label={`HSN line ${line.serial}`} value={line.hsn} onChange={event => updateReviewLine(index, {hsn: event.target.value})}/></td>
+                      <td><input aria-label={`MRP line ${line.serial}`} inputMode="decimal" value={line.mrp} onChange={event => updateReviewLine(index, {mrp: event.target.value})}/></td>
+                      <td><input aria-label={`Rate line ${line.serial}`} inputMode="decimal" value={line.rate} onChange={event => updateReviewLine(index, {rate: event.target.value})}/></td>
+                      <td><input aria-label={`Discount line ${line.serial}`} inputMode="decimal" value={line.discount} onChange={event => updateReviewLine(index, {discount: event.target.value})}/></td>
+                      <td><input aria-label={`CGST line ${line.serial}`} inputMode="decimal" value={line.cgst} onChange={event => updateReviewLine(index, {cgst: event.target.value})}/></td>
+                      <td><input aria-label={`SGST line ${line.serial}`} inputMode="decimal" value={line.sgst} onChange={event => updateReviewLine(index, {sgst: event.target.value})}/></td>
                       <td>
                         {line.product_id ? (
                           <span className="outbound-match-confirmed">{chosen ? `${chosen.code} · ${chosen.name}` : "Matched automatically"}</span>

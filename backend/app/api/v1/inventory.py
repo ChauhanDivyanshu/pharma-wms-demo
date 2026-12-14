@@ -50,10 +50,21 @@ def batches(product_id: int | None = None, db: Session = Depends(get_db)):
     statement = select(Batch).order_by(Batch.expiry_date)
     if product_id is not None:
         statement = statement.where(Batch.product_id == product_id)
+    balances = db.execute(
+        select(InventoryLocationBalance.batch_id, WarehouseLocation)
+        .join(WarehouseLocation, WarehouseLocation.id == InventoryLocationBalance.location_id)
+        .where(InventoryLocationBalance.quantity > 0)
+    ).all()
+    location_names: dict[int, list[str]] = {}
+    for batch_id, location in balances:
+        location_names.setdefault(batch_id, []).append(
+            " / ".join(location_dict(db, location)["display_path"])
+        )
     return [
         {"id": batch.id, "product_id": batch.product_id, "product": db.get(Product, batch.product_id).name,
          "batch_number": batch.batch_number, "manufacturing_date": batch.manufacturing_date.isoformat() if batch.manufacturing_date else None,
          "expiry_date": batch.expiry_date.isoformat(),
-         "quantity": batch.quantity, "location": batch.location, "quality_status": batch.quality_status}
+         "quantity": batch.quantity, "location": " · ".join(location_names.get(batch.id, [])) or batch.location or "Unlocated",
+         "quality_status": batch.quality_status}
         for batch in db.scalars(statement).all()
     ]

@@ -33,7 +33,7 @@ type UserRow = {
   last_login_at: string | null;
 };
 type Permission = {code:string; module:string; action:string; display_name:string; description:string};
-type NavigationItem = {key:string; label:string; group:string};
+type NavigationItem = {key:string; label:string; group:string; permission:string};
 type UserPage = {items:UserRow[]; total:number; active_count:number; inactive_count:number};
 type RolePage = {items:Role[]; total:number};
 type PermissionCatalogue = {permissions:Permission[]; navigation:NavigationItem[]};
@@ -276,7 +276,6 @@ function RolesPage({user}: {user:AuthUser}) {
   const [message,setMessage] = useState("");
   const [draft,setDraft] = useState({code:"",display_name:"",description:""});
   const [permissionCodes,setPermissionCodes] = useState<string[]>([]);
-  const [visibleModules,setVisibleModules] = useState<string[]>([]);
   const canCreate=user.permissions.includes("roles.create");
   const canUpdate=user.permissions.includes("roles.update");
   const canGrant=user.permissions.includes("roles.assign_permissions");
@@ -285,7 +284,7 @@ function RolesPage({user}: {user:AuthUser}) {
   const catalogue=useQuery({queryKey:["admin-permissions"],queryFn:async()=>(await api.get<PermissionCatalogue>("/admin/permissions")).data});
   const currentRole=roles.data?.items.find(role=>role.id===selectedId) ?? null;
   const create=useMutation({
-    mutationFn:async()=>api.post("/admin/roles",{...draft,permission_codes:permissionCodes,visible_modules:visibleModules}),
+    mutationFn:async()=>api.post("/admin/roles",{...draft,permission_codes:permissionCodes,visible_modules:[]}),
     onSuccess:async response=>{setMessage("Role created.");setSelectedId(response.data.id);await client.invalidateQueries({queryKey:["admin-roles"]});},
     onError:error=>setMessage(errorMessage(error)),
   });
@@ -293,7 +292,6 @@ function RolesPage({user}: {user:AuthUser}) {
     mutationFn:async()=>{
       if(selectedId===null) throw new Error("Select a role first.");
       await api.put(`/admin/roles/${selectedId}/permissions`,{permission_codes:permissionCodes});
-      await api.put(`/admin/roles/${selectedId}/navigation`,{visible_modules:visibleModules});
       return selectedId;
     },
     onSuccess:async()=>{setMessage("Permission and navigation changes saved; affected sessions were revoked.");await client.invalidateQueries({queryKey:["admin-roles"]});},
@@ -313,7 +311,6 @@ function RolesPage({user}: {user:AuthUser}) {
     setSelectedId(role.id);
     setDraft({code:role.code,display_name:role.display_name,description:role.description});
     setPermissionCodes(role.permission_codes);
-    setVisibleModules(Object.entries(role.navigation).filter(([,visible])=>visible).map(([key])=>key));
     setMessage("");
   };
   const permissionGroups=useMemo(()=>{
@@ -325,6 +322,11 @@ function RolesPage({user}: {user:AuthUser}) {
   const assignableCodes=(catalogue.data?.permissions??[])
     .filter(permission=>user.permissions.includes(permission.code))
     .map(permission=>permission.code);
+  const moduleHasPermission=(key:string)=>{
+    if(key==="reports")return ["inventory.read","grn.read","sales.read","storage.read","variances.read","rfid.read","printer.read"].some(code=>permissionCodes.includes(code));
+    const permission=catalogue.data?.navigation.find(item=>item.key===key)?.permission;
+    return Boolean(permission&&permissionCodes.includes(permission));
+  };
   const toggleCodes=(codes:string[])=>{
     const changeable=codes.filter(code=>assignableCodes.includes(code));
     const allSelected=changeable.length>0&&changeable.every(code=>permissionCodes.includes(code));
@@ -342,7 +344,7 @@ function RolesPage({user}: {user:AuthUser}) {
     <div className="admin-grid roles-grid">
       <section className="card pad">
         <div className="admin-section-heading"><div className="section-title"><span className="step">1</span><div><h2>{selectedId===null?"Create custom role":"Edit role"}</h2><p>{currentRole?.assigned_user_count??0} assigned users</p></div></div>
-          <button type="button" className="button light" disabled={!canCreate} onClick={()=>{setSelectedId(null);setDraft({code:"",display_name:"",description:""});setPermissionCodes([]);setVisibleModules([]);setMessage("");}}>New role</button>
+          <button type="button" className="button light" disabled={!canCreate} onClick={()=>{setSelectedId(null);setDraft({code:"",display_name:"",description:""});setPermissionCodes([]);setMessage("");}}>New role</button>
         </div>
         <form onSubmit={event=>{event.preventDefault();selectedId===null?create.mutate():update.mutate();}}>
           <div className="field-grid">
@@ -397,10 +399,11 @@ function RolesPage({user}: {user:AuthUser}) {
         </div>
         <div className="permission-key"><span>READ</span><span>CREATE</span><span>UPDATE</span><span>DELETE</span><span>APPROVE</span><span>OTHER actions are available from the cell menu</span></div>
         <div className="permission-module">
-          <h3>Navigation visibility</h3>
+          <h3>Available modules</h3>
+          <p>Modules appear automatically when this role has their required permission. Page access is checked again by the app and API.</p>
           {(catalogue.data?.navigation??[]).map(item=><label className="admin-check permission-row" key={item.key}>
-            <input type="checkbox" checked={visibleModules.includes(item.key)} disabled={!currentRole||currentRole.is_system_role||!canGrant} onChange={()=>setVisibleModules(checked(visibleModules,item.key))}/>
-            <span>{item.label}<small>{item.group}</small></span>
+            <input type="checkbox" checked={moduleHasPermission(item.key)} disabled/>
+            <span>{item.label}<small>{item.group} · {item.permission}</small></span>
           </label>)}
         </div>
         {currentRole&&<button className="button primary" disabled={!canGrant||currentRole.is_system_role||savePermissions.isPending} onClick={()=>savePermissions.mutate()}>{savePermissions.isPending?"Saving…":"Save permissions & navigation"}</button>}

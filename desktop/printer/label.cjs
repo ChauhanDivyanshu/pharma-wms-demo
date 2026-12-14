@@ -20,7 +20,7 @@ function validateProfile(raw = {}) {
   // Host, native executable paths, and arbitrary commands are never renderer inputs.
   for (const key of Object.keys(raw)) if (!Object.hasOwn(DEFAULT_PROFILE, key)) throw new Error(`Unsupported printer setting: ${key}`);
   const p = { ...DEFAULT_PROFILE, ...raw };
-  if (p.driver !== "IDENTIUM_LEGACY_USB") throw new Error("Select the SITS Identium legacy USB driver.");
+  if (p.driver !== "IDENTIUM_LEGACY_USB") throw new Error("Select the configured Identium printer driver.");
   finite(p.widthMm, "Roll width (mm)", 20, 108);
   finite(p.heightMm, "Roll height (mm)", 10, 200);
   finite(p.printAreaHeightMm, "Print area height (mm)", 10, p.heightMm);
@@ -82,7 +82,14 @@ function buildLayout(rawJob, rawProfile) {
   const capacity = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287];
   const version = capacity.findIndex((n) => job.qrData.length <= n) + 1;
   const modules = 17 + version * 4;
-  const modulesWithQuietZone = modules + 8;
+  // Reserve four quiet-zone modules on every side in the actual label box.
+  // The legacy QR SDK may add its own four-module quiet zone to the symbol.
+  // Size the module against both cases, so neither SDK behavior can push the
+  // printed symbol past the previewed box or the physical label edge.
+  const quietZoneModules = 4;
+  const modulesWithQuietZone = modules + quietZoneModules * 2;
+  const sdkQuietZoneAllowance = quietZoneModules * 2;
+  const safeQrExtentModules = modulesWithQuietZone + sdkQuietZoneAllowance;
   const smallCompact = profile.template === "compact" && profile.widthMm <= 50 && profile.printAreaHeightMm <= 32;
   const compactReference = /CTN-\d+$/i.exec(job.cartonCode)?.[0] || job.id;
   const lines = smallCompact
@@ -103,9 +110,12 @@ function buildLayout(rawJob, rawProfile) {
   } else {
     qrMaxSide = Math.min(width - margin * 2, areaHeight - margin * 2 - gap - lines.length * minFont - (lines.length - 1) * lineGap);
   }
-  const moduleSize = Math.min(8, Math.floor(qrMaxSide / modulesWithQuietZone));
+  const moduleSize = Math.min(8, Math.floor(qrMaxSide / safeQrExtentModules));
   if (moduleSize < 2) throw new Error("The QR and label details do not fit this roll/print area. Select a larger roll or a shorter QR reference.");
-  const qrSize = modulesWithQuietZone * moduleSize;
+  // Center the symbol with its four-module quiet zone plus an allowance for a
+  // second four-module quiet zone added internally by the printer SDK. The
+  // command starts four modules inside this conservative footprint.
+  const qrSize = safeQrExtentModules * moduleSize;
   if (!stacked) {
     qrX = margin; qrY = Math.round((areaHeight - qrSize) / 2);
     textX = qrX + qrSize + gap; textWidth = width - textX - margin;
