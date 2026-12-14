@@ -24,7 +24,7 @@ export function Inventory() {
           <td><strong>{product.name}</strong><small>{product.code}</small></td><td className="mono">{product.hsn}</td>
           <td>{product.pack}</td><td>{product.manufacturer}</td><td>₹{product.mrp.toFixed(2)}</td>
           <td>{(product.available_stock || 0).toLocaleString("en-IN")} {product.unit}</td>
-          <td>{product.stock_locations?.length ? product.stock_locations.map(location => <small key={location.id}>{location.path?.join(" / ") || location.name} · {location.quantity.toLocaleString("en-IN")}</small>) : <span>—</span>}</td>
+          <td className="inventory-location">{product.stock_locations?.length ? product.stock_locations.map(location => <small key={location.id}>{location.display_path?.join(" / ") || location.path?.join(" / ") || location.name} · {location.quantity.toLocaleString("en-IN")}</small>) : <span>—</span>}</td>
         </tr>)}</tbody></table></div>
       {query.isLoading && <div className="empty">Loading products…</div>}
       {query.isError && <div className="empty">No live inventory data is available.</div>}

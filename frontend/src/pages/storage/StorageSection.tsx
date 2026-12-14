@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowLeft, ArrowRight, Printer, Search, X } from "lucide-react";
 import { api, type Batch, type Product, type WarehouseLocation } from "../../services/api";
 import { loadCartonLabel } from "../../services/labelData";
@@ -39,12 +39,14 @@ type CartonMovement = Omit<Movement, "batch_id" | "product" | "batch" | "quantit
 const count = (value: number | undefined) => value === undefined ? "—" : value.toLocaleString("en-IN");
 const grnName = (carton: Carton) => carton.grn_number || `GRN-${String(carton.grn_id).padStart(5, "0")}`;
 const when = (value: string) => value ? new Date(value).toLocaleString() : "—";
-const locationText = (location: WarehouseLocation | null) => location ? `${location.warehouse || ""} · ${location.path?.join(" / ") || location.name} · ${location.code}` : "Not assigned";
+const locationText = (location: WarehouseLocation | null) => location ? `${location.display_path?.join(" / ") || location.path?.join(" / ") || location.name} · ${location.code}` : "Not assigned";
 
 export function StorageSection({letter}: {letter: string}) {
   const section = letter.toUpperCase();
   const validSection = /^[A-Z]$/.test(section);
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const floorCode = searchParams.get("floor") || "WH01-BSMT";
   const client = useQueryClient();
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
@@ -58,9 +60,10 @@ export function StorageSection({letter}: {letter: string}) {
   const [loadingLabel, setLoadingLabel] = useState<number | null>(null);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
-  const overview = useQuery({queryKey: ["storage-overview"], queryFn: async () => (await api.get<SectionSummary[]>("/storage/overview")).data, enabled: validSection});
+  const overview = useQuery({queryKey: ["storage-overview", floorCode], queryFn: async () => (await api.get<SectionSummary[]>("/storage/overview", {params:{floor_code:floorCode}})).data, enabled: validSection});
+  const floors = useQuery({queryKey:["storage-floors"],queryFn:async()=> (await api.get<Array<{code:string;name:string;display_name:string}>>("/storage/floors")).data,enabled:validSection});
   const products = useQuery({queryKey: ["products"], queryFn: async () => (await api.get<Product[]>("/products")).data, enabled: validSection});
-  const batches = useQuery({queryKey: ["batches"], queryFn: async () => (await api.get<Batch[]>("/batches")).data, enabled: validSection});
+  const batches = useQuery({queryKey: ["section-balances", floorCode, section], queryFn: async () => (await api.get<Batch[]>("/storage/section-balances", {params:{floor_code:floorCode,letter:section}})).data, enabled: validSection});
   const cartons = useQuery({queryKey: ["storage-cartons"], queryFn: async () => (await api.get<Carton[]>("/storage/cartons")).data, enabled: validSection});
   const locations = useQuery({queryKey: ["all-storage-locations"], queryFn: async () => (await api.get<WarehouseLocation[]>("/storage/locations")).data, enabled: validSection});
   const tasks = useQuery({queryKey: ["putaway"], queryFn: async () => (await api.get<Task[]>("/storage/putaway")).data, enabled: validSection});
@@ -74,8 +77,8 @@ export function StorageSection({letter}: {letter: string}) {
       if (!scanned) {
         const selected = locations.data?.find(location => location.id === destination);
         const mixed = cartons.data?.find(carton => carton.id === task.carton_id)?.mixed || false;
-        if (!selected?.active || (mixed ? selected.level !== "MIXED" : !["BIN", "LOCATION"].includes(selected.level))) {
-          throw new Error(mixed ? "Choose a designated mixed location for this carton." : "Choose an active bin or location for this carton.");
+        if (!selected?.active || (mixed ? selected.level !== "MIXED" : !["SECTION", "BIN", "LOCATION"].includes(selected.level))) {
+          throw new Error(mixed ? "Choose a designated mixed location for this carton." : "Choose a Basement section or active Ground Floor location.");
         }
       }
       return api.post(`/storage/putaway/${task.id}/confirm`, {
@@ -90,15 +93,16 @@ export function StorageSection({letter}: {letter: string}) {
     onError: error => {setNotice(""); setActionError(errorMessage(error));},
   });
 
-  const sectionProducts = (products.data || []).filter(product => product.suggested_section === section);
-  const productIds = new Set(sectionProducts.map(product => product.id));
-  const sectionBatches = (batches.data || []).filter(batch => productIds.has(batch.product_id));
+  const productIds = new Set((batches.data || []).map(batch => batch.product_id));
+  const sectionProducts = (products.data || []).filter(product => productIds.has(product.id));
+  const sectionBatches = batches.data || [];
   const batchIds = new Set(sectionBatches.map(batch => batch.id));
-  const sectionLocations = (locations.data || []).filter(location => location.storage_letter === section);
+  const sectionLocations = (locations.data || []).filter(location => location.floor_code === floorCode && location.storage_letter === section
+    && ["SECTION", "BIN", "LOCATION"].includes(location.level));
   const locationIds = new Set(sectionLocations.map(location => location.id));
   const leafLocations = (locations.data || []).filter(location => location.active && ["BIN", "LOCATION", "MIXED"].includes(location.level)
     && !(locations.data || []).some(child => child.active && child.parent_id === location.id));
-  const sectionCartons = (cartons.data || []).filter(carton => carton.storage_section === section || carton.location?.storage_letter === section || carton.items.some(item => item.section === section));
+  const sectionCartons = (cartons.data || []).filter(carton => carton.location?.floor_code === floorCode && (carton.storage_section === section || carton.location?.storage_letter === section || carton.items.some(item => item.section === section)));
   const sectionTasks = (tasks.data || []).filter(task => task.suggested_section === section && task.status === "PENDING");
   const summary = overview.data?.find(item => item.letter === section);
   const query = search.trim().toLowerCase();
@@ -128,13 +132,13 @@ export function StorageSection({letter}: {letter: string}) {
     try {setPrintJobs([await loadCartonLabel(cartonId)]);} catch (error) {setActionError(errorMessage(error));}
     finally {setLoadingLabel(null);}
   };
-  const loading = overview.isLoading || products.isLoading || batches.isLoading || cartons.isLoading || locations.isLoading || tasks.isLoading;
-  const errors = [overview, products, batches, cartons, locations, tasks].filter(result => result.isError);
+  const loading = overview.isLoading || products.isLoading || batches.isLoading || cartons.isLoading || locations.isLoading || tasks.isLoading || floors.isLoading;
+  const errors = [overview, products, batches, cartons, locations, tasks, floors].filter(result => result.isError);
   if (!validSection) return <section className="content"><Notice error="Choose a storage section between A and Z."/><button className="button secondary" onClick={() => navigate("/storage")}>Back to A–Z storage</button></section>;
 
   return <section className="content warehouse-section-page">
-    <button className="button light wh-back" onClick={() => navigate("/storage")}><ArrowLeft size={16}/> A–Z storage</button>
-    <PageTitle eyebrow={`BASEMENT SECTION ${section}`} title={`Section ${section}`} caption={`Cartons and medicine stock for ${section}, with Ground Floor locations available when loose-item storage is needed.`}/>
+    <button className="button light wh-back" onClick={() => navigate(`/storage?floor=${encodeURIComponent(floorCode)}`)}><ArrowLeft size={16}/> A–Z storage</button>
+    <PageTitle eyebrow={`${floors.data?.find(floor=>floor.code===floorCode)?.display_name||"WAREHOUSE"} · SECTION ${section}`} title={`Section ${section}`} caption={`Products and cartons currently recorded in ${floors.data?.find(floor=>floor.code===floorCode)?.display_name||"this floor"}.`}/>
     {loading && <div className="notice" role="status">Loading section {section}…</div>}
     {errors.length > 0 && <Notice error="Some section data could not be loaded. Check your connection and permissions; unavailable metrics are shown as —."/>}
     {actionError && <Notice error={actionError}/>}
@@ -144,21 +148,20 @@ export function StorageSection({letter}: {letter: string}) {
         ["Products", products.data ? sectionProducts.length : undefined],
         ["Related cartons", cartons.data ? sectionCartons.length : undefined],
         ["Physically located units", summary?.available_stock],
-        ["Pending putaway units", tasks.data ? sectionTasks.reduce((sum, task) => sum + task.quantity, 0) : undefined],
         ["Occupied locations", summary?.occupied_locations],
-        ["Empty configured locations", summary?.empty_locations],
+        ["Empty storage locations", summary?.empty_locations],
         ["Low-stock products", summary?.low_stock_alerts],
         ["Batches expiring within 90 days", summary?.near_expiry_items],
       ].map(([label, value]) => <article className="card wh-metric" key={String(label)}><span>{label}</span><strong>{count(value as number | undefined)}</strong></article>)}
     </div>
-    <p className="wh-explanation">Located units are physical location balances. They include stock that may be reserved or on quality hold; they are not an available-to-dispatch count. Related cartons include expected receiving cartons, missing-carton records, cartons awaiting placement and cartons already stored here.</p>
+      <p className="wh-explanation">Cartons are stored in Basement under this letter. Ground Floor locations are for loose stock. “Empty storage locations” counts usable destinations with no stock.</p>
 
     <article className="card pad wh-section">
-      <div className="card-heading"><div><div className="eyebrow">CONFIGURED WAREHOUSE LOCATIONS</div><h2>Racks, shelves and bins</h2></div><span>{sectionLocations.length} records</span></div>
+      <div className="card-heading"><div><div className="eyebrow">STORAGE LOCATIONS</div><h2>Section {section} locations</h2></div><span>{sectionLocations.length} locations</span></div>
       <div className="wh-locations">{sectionLocations.map(location => <button className={`wh-location${locationFilter === String(location.id) ? " selected" : ""}`} key={location.id} onClick={() => setLocationFilter(locationFilter === String(location.id) ? "" : String(location.id))}>
-        <span>{location.level} · {location.active ? "Active" : "Inactive"}</span><strong>{location.name}</strong><code>{location.code}</code><small>{location.warehouse} · {location.path?.join(" / ")}</small>
+        <span>{location.display_path?.[0] === "Basement" ? "Cartons" : "Loose stock"}</span><strong>{location.display_path?.join(" / ") || location.name}</strong><code>{location.code}</code>
       </button>)}</div>
-      {!locations.isLoading && !locations.isError && sectionLocations.length === 0 && <div className="empty">No locations configured under section {section}. Add the actual racks and bins in Warehouses & products.</div>}
+      {!locations.isLoading && !locations.isError && sectionLocations.length === 0 && <div className="empty">No storage locations configured under section {section}.</div>}
     </article>
 
     <article className="card table-card wh-section">
@@ -176,7 +179,7 @@ export function StorageSection({letter}: {letter: string}) {
           <td>{carton.items.length ? carton.items.map((item, index) => <div className="wh-cell-line" key={`${item.product_code}-${item.batch}-${index}`}><strong>{item.product}</strong><small>{item.product_code} · {item.batch} · Exp {item.expiry_date}</small></div>) : <div className="wh-cell-line"><strong>{carton.product || "Contents not assigned"}</strong><small>{carton.product_code} · {carton.batch || "—"} · Exp {carton.expiry_date || "—"}</small></div>}</td>
           <td>{carton.actual_quantity !== undefined && carton.actual_quantity !== null ? count(carton.actual_quantity) : carton.verification_status === "PENDING" ? "Unverified" : count(carton.items.reduce((sum, item) => sum + item.quantity, 0))}<small>Receipt quantity; see current batch balance below</small></td>
           <td><span className={`wh-status ${(carton.variance_quantity || 0) === 0 ? "" : "warning"}`}>{carton.variance_quantity ? `${carton.variance_quantity > 0 ? "+" : ""}${carton.variance_quantity} ${carton.variance_quantity < 0 ? "shortage" : "excess"}` : carton.verification_status === "PENDING" ? "Pending" : "No variance"}</span></td>
-          <td>{carton.location?.code || "Pending assignment"}<small>{carton.location?.path?.join(" / ")}</small></td>
+          <td>{carton.location?.display_path?.join(" / ") || carton.location?.code || "Pending assignment"}<small>{carton.location?.code}</small></td>
           <td><span className="wh-status">{carton.verification_status || carton.status}</span><small>GRN {carton.grn_status || carton.status}</small></td>
           <td><div className="wh-actions"><button className="button light" onClick={() => setSelectedCarton(carton.id)}>View details</button><button className="button light" disabled={loadingLabel !== null || carton.label_available === false || carton.physically_present === false || carton.verification_status === "PENDING"} onClick={() => void loadLabel(carton.id)}><Printer size={14}/>{loadingLabel === carton.id ? "Loading…" : "Print label"}</button></div></td>
         </tr>)}
@@ -212,11 +215,11 @@ export function StorageSection({letter}: {letter: string}) {
     </article>}
 
     <article className="card table-card wh-section"><div className="receiving-table-heading"><div><div className="eyebrow">PRODUCT BATCH BALANCES</div><h2>Medicines assigned to section {section}</h2></div></div>
-      <div className="table-scroll"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Expiry</th><th>Current units</th><th>Quality</th><th>Recorded batch location</th></tr></thead><tbody>{sectionBatches.filter(batch => !query || `${batch.product} ${batch.batch_number}`.toLowerCase().includes(query)).map(batch => <tr key={batch.id}><td>{batch.product}<small>{sectionProducts.find(product => product.id === batch.product_id)?.code}</small></td><td>{batch.batch_number}</td><td>{batch.expiry_date}</td><td>{count(batch.quantity)}</td><td><span className={`wh-status ${batch.quality_status !== "RELEASED" ? "warning" : ""}`}>{batch.quality_status}</span></td><td>{batch.location || "Unlocated"}</td></tr>)}</tbody></table></div>
+      <div className="table-scroll"><table><thead><tr><th>Medicine</th><th>Batch</th><th>Expiry</th><th>Current units</th><th>Quality</th><th>Recorded batch location</th></tr></thead><tbody>{sectionBatches.filter(batch => !query || `${batch.product} ${batch.batch_number}`.toLowerCase().includes(query)).map(batch => <tr key={batch.id}><td>{batch.product}<small>{sectionProducts.find(product => product.id === batch.product_id)?.code}</small></td><td>{batch.batch_number}</td><td>{batch.expiry_date}</td><td>{count(batch.quantity)}</td><td><span className={`wh-status ${batch.quality_status !== "RELEASED" ? "warning" : ""}`} title={batch.quality_status === "QUARANTINED" ? "Quality hold: stock remains recorded but cannot be dispatched until Quality releases it." : undefined}>{batch.quality_status}</span>{batch.quality_status === "QUARANTINED" && <small>Quality hold · not dispatchable</small>}</td><td>{batch.location || "Unlocated"}</td></tr>)}</tbody></table></div>
       {!batches.isLoading && !batches.isError && !sectionBatches.length && <div className="empty">No batch records for medicines in section {section}.</div>}
       <p className="wh-explanation wh-pad">Batch balances are current totals for these products across locations. Carton receipt quantities above are historical and may differ after dispatch.</p>
     </article>
-    <article className="card table-card wh-section"><div className="receiving-table-heading"><div><div className="eyebrow">AUDIT TRAIL</div><h2>Recent section movements</h2></div><span>From the latest 500 warehouse movements</span></div>
+    <article className="card table-card wh-section"><div className="receiving-table-heading"><div><div className="eyebrow">LOCATION HISTORY</div><h2>Recent section movements</h2></div><span>Latest 500 movements</span></div>
       {movements.isError && <Notice error={errorMessage(movements.error)}/>}
       <div className="table-scroll"><table><thead><tr><th>Date / operator</th><th>Product / batch</th><th>Movement / reference</th><th>From → to</th><th>Quantity</th><th>Reason</th></tr></thead><tbody>{relevantMovements.map(item => <tr key={item.id}><td>{when(item.created_at)}<small>{item.created_by}</small></td><td>{item.product}<small>{item.batch}</small></td><td>{item.movement_type}<small>{item.reference}</small></td><td>{item.from_location?.code || "Unlocated"} → {item.to_location?.code || "—"}</td><td>{count(item.quantity)}</td><td>{item.reason}</td></tr>)}</tbody></table></div>
       {!movements.isLoading && !movements.isError && !relevantMovements.length && <div className="empty">No recent recorded movements for this section.</div>}

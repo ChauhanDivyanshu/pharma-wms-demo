@@ -1,4 +1,4 @@
-import { AlertTriangle, BarChart3, Building2, ClipboardCheck, ClipboardList, Database, FileScan, KeyRound, LayoutDashboard, Package, PackageSearch, Printer, Radio, Settings, ShieldCheck, ShoppingCart, Truck, Users, Warehouse, Activity, Server } from "lucide-react";
+import { AlertTriangle, BarChart3, Building2, ClipboardCheck, ClipboardList, Database, FileScan, KeyRound, LayoutDashboard, Package, PackageSearch, Printer, Radio, Settings, ShieldCheck, ShoppingCart, Truck, Users, Warehouse, Activity, Server, ScanLine, ReceiptText } from "lucide-react";
 
 import type { View } from "../types/navigation";
 export const navigation: { id: View; label: string; icon: typeof LayoutDashboard; permissionKey?: string }[] = [
@@ -8,6 +8,8 @@ export const navigation: { id: View; label: string; icon: typeof LayoutDashboard
   { id: "inward", label: "Invoice OCR & GRN", icon: FileScan, permissionKey: "inward" },
   { id: "grn", label: "GRN history", icon: Truck, permissionKey: "grn" },
   { id: "outbound", label: "Sales & dispatch", icon: ShoppingCart, permissionKey: "outbound" },
+  { id: "handheld", label: "Handheld picking", icon: ScanLine, permissionKey: "handheld" },
+  { id: "accounting", label: "Accountant billing", icon: ReceiptText, permissionKey: "accounting" },
   { id: "inventory", label: "Product inventory", icon: Package, permissionKey: "inventory" },
   { id: "storage", label: "A–Z storage & putaway", icon: Warehouse, permissionKey: "storage" },
   { id: "rfid", label: "RFID & QR tags", icon: Radio, permissionKey: "rfid" },
@@ -24,9 +26,21 @@ export const navigation: { id: View; label: string; icon: typeof LayoutDashboard
   { id: "settings", label: "API connection", icon: Settings },
   { id: "account", label: "My account", icon: KeyRound },
 ];
+// Groups are permanently visible parent sections; child links stay expanded
+// underneath and are filtered individually by the user's permissions.
+export const navigationGroups: { id: string; label: string; children: View[] }[] = [
+  { id: "operations", label: "Warehouse Operations", children: ([
+    "dashboard", "master", "batches", "inward", "grn", "outbound", "handheld", "accounting",
+    "inventory", "storage", "rfid", "printer", "variance", "quality", "reports", "ledger",
+  ] as View[]) },
+  { id: "administration", label: "Administration", children: ([
+    "adminUsers", "adminRoles", "adminActivity", "adminSystem", "adminDatabase",
+  ] as View[]) },
+  { id: "account-settings", label: "System & account", children: ["settings", "account"] as View[] },
+];
 export const viewPaths: Record<View,string> = {
   dashboard:"/", inventory:"/inventory", inward:"/inward", grn:"/grn", rfid:"/rfid",
-  ledger:"/ledger", outbound:"/outbound", master:"/master", account:"/account",
+  ledger:"/ledger", outbound:"/outbound", handheld:"/handheld", accounting:"/accounting", master:"/master", account:"/account",
   batches:"/batches", quality:"/quality", reports:"/reports", settings:"/settings",
   storage:"/storage", variance:"/variance-reports", printer:"/printer-settings",
   adminUsers:"/admin/users", adminRoles:"/admin/roles", adminActivity:"/admin/activity-logs",

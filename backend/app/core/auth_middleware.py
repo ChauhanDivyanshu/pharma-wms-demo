@@ -8,7 +8,7 @@ from sqlalchemy import select
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.core.permission_catalogue import permission_for_route
-from app.core.rbac import effective_permissions, write_audit
+from app.core.rbac import effective_permissions, is_super_admin, write_audit
 from app.core.security import as_utc, decode_access_token, utc_now
 from app.database.session import SessionLocal
 from app.models import RefreshToken, Role, User, UserRole
@@ -92,7 +92,9 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": "User role is not configured"}, status_code=403)
 
             permissions = effective_permissions(db, actor)
+            super_admin = is_super_admin(db, actor)
             required = required_permission(path, request.method)
+            required_any = required.split("|") if required else []
             self_change_routes = {
                 ("GET", "/api/v1/auth/me"),
                 ("POST", "/api/v1/auth/logout"),
@@ -102,7 +104,7 @@ class ApiAuthMiddleware(BaseHTTPMiddleware):
                 request.method.upper(), path,
             ) not in self_change_routes
             if required is None or password_change_only or (
-                required != "auth.self" and required not in permissions
+                required != "auth.self" and not any(code in permissions for code in required_any) and not super_admin
             ):
                 write_audit(
                     db,

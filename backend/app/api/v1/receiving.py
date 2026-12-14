@@ -7,11 +7,12 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from app.database.session import get_db
-from app.models import (Batch, CartonLocationMovement, CartonStockBalance, Document, GrnCarton,
+from app.models import (AuditLog, Batch, CartonLocationMovement, CartonStockBalance, Document, GrnCarton,
                         GrnCartonItem, GrnLineItem, InventoryLocationBalance, LedgerMovement,
-                        LocationMovement, Product, PutawayTask, ReceivingAudit,
-                        ReceivingVariance, Warehouse, WarehouseLocation)
+                        LocationMovement, Product, PutawayTask, ReceivingAudit, RfidTag,
+                        ReceivingVariance, StockReservation, Warehouse, WarehouseLocation)
 from app.models.entities import LabelPrintEvent, utcnow
+from app.core.rbac import is_super_admin
 from app.services.ocr_service import extract_invoice, extract_text
 from app.services.storage_service import product_storage_letter, suggested_locations
 from app.services.receiving_service import (audit, carton_dict, lock_receiving,
@@ -27,7 +28,7 @@ def _default_receiving_location(db: Session, letter: str | None = None) -> Wareh
     if warehouse is None:
         raise HTTPException(409, "Create an active warehouse before receiving stock.")
     location = basement_location(db, warehouse, letter)
-    if not location.active or location.level not in {"LOCATION", "MIXED"}:
+    if not location.active or location.level not in {"SECTION", "MIXED"}:
         raise HTTPException(409, "The Basement A–Z receiving location is inactive or misconfigured.")
     return location
 
@@ -49,7 +50,7 @@ async def extract_document(file: UploadFile = File(...), db: Session = Depends(g
     fields = extract_invoice(text)
     document = db.scalar(select(Document).where(Document.invoice_number == fields["invoice_number"])) if fields["invoice_number"] else None
     if document and document.status == "POSTED":
-        raise HTTPException(409, "This invoice has already been posted")
+        raise HTTPException(409, f"This invoice is already posted as GRN-{document.id:05d}. A Super Admin can remove test receipts from GRN history when their stock has not been moved or used.")
     if document and document.status == "RECEIVING":
         raise HTTPException(409, "This invoice is already in carton verification")
     if document is None:
@@ -173,9 +174,139 @@ def create_grn(payload: PostGrn, request: Request, db: Session = Depends(get_db)
 
 
 @router.get("/api/v1/grn")
-def list_grn(db: Session = Depends(get_db)):
-    return [_summary(db, doc) for doc in db.scalars(select(Document).where(
-        Document.status.in_(("RECEIVING", "POSTED"))).order_by(Document.id.desc())).all()]
+def list_grn(request: Request, db: Session = Depends(get_db)):
+    can_delete = is_super_admin(db, request.state.user)
+    return [{**_summary(db, doc), "can_delete_test_data": can_delete} for doc in db.scalars(select(Document).where(
+        Document.status.in_(("REVIEW", "RECEIVING", "POSTED"))).order_by(Document.id.desc())).all()]
+
+
+@router.delete("/api/v1/grn/{document_id}")
+def delete_test_grn(document_id: int, request: Request, db: Session = Depends(get_db)):
+    if not is_super_admin(db, request.state.user):
+        raise HTTPException(403, "Only a Super Admin can delete invoice test data")
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(404, "Invoice or GRN not found")
+
+    lines = db.scalars(select(GrnLineItem).where(GrnLineItem.document_id == document_id)).all()
+    line_batch_ids = {line.batch_id for line in lines}
+    cartons = db.scalars(select(GrnCarton).where(GrnCarton.document_id == document_id)).all()
+    carton_ids = [item.id for item in cartons]
+    line_ids = [item.id for item in lines]
+    items = db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id.in_(carton_ids))).all() if carton_ids else []
+    receipt_by_batch: dict[int, int] = {}
+    receipt_by_location: dict[tuple[int, int], int] = {}
+
+    if document.status == "POSTED":
+        for item in items:
+            line = db.get(GrnLineItem, item.grn_line_id)
+            carton = db.get(GrnCarton, item.carton_id)
+            stock = db.scalar(select(CartonStockBalance).where(
+                CartonStockBalance.carton_id == carton.id,
+                CartonStockBalance.batch_id == line.batch_id,
+            ))
+            if stock is None or stock.location_id is None or stock.quantity != item.quantity:
+                raise HTTPException(409, "This receipt has been moved, split, or partly used. Keep it in history; return its stock to the original cartons before deleting test data.")
+            receipt_by_batch[line.batch_id] = receipt_by_batch.get(line.batch_id, 0) + item.quantity
+            key = (line.batch_id, stock.location_id)
+            receipt_by_location[key] = receipt_by_location.get(key, 0) + item.quantity
+
+        for batch_id, quantity in receipt_by_batch.items():
+            batch = db.get(Batch, batch_id)
+            if batch is None or batch.quantity < quantity:
+                raise HTTPException(409, "Receipt quantities no longer reconcile with batch stock; keep this invoice for inventory history.")
+            if db.scalar(select(StockReservation.id).where(StockReservation.batch_id == batch_id).limit(1)):
+                raise HTTPException(409, "This receipt's batch is reserved for an order. Cancel the reservation before deleting the test invoice.")
+            if db.scalar(select(RfidTag.id).where(RfidTag.batch_id == batch_id).limit(1)):
+                raise HTTPException(409, "This receipt's batch has item tags. Remove or reconcile those tags before deleting the invoice.")
+            movements = db.scalars(select(LocationMovement).where(LocationMovement.batch_id == batch_id)).all()
+            if any(not (
+                movement.movement_type == "GRN_RECEIPT" and movement.reference.startswith(f"GRN-{document_id:05d}/")
+                or movement.movement_type == "BSMT_SECTION_SIMPLIFY"
+                and movement.reason == "Basement stock moved to its alphabetic section"
+            ) for movement in movements):
+                raise HTTPException(409, "This receipt's stock has later warehouse movements. Keep the invoice in history.")
+            ledger = db.scalars(select(LedgerMovement).where(LedgerMovement.batch_id == batch_id)).all()
+            if any(movement.movement_type != "GRN_RECEIPT" or not movement.reference.startswith(f"GRN-{document_id:05d}/") for movement in ledger):
+                raise HTTPException(409, "This receipt's stock has later ledger activity. Keep the invoice in history.")
+
+        for (batch_id, location_id), quantity in receipt_by_location.items():
+            balance = db.scalar(select(InventoryLocationBalance).where(
+                InventoryLocationBalance.batch_id == batch_id,
+                InventoryLocationBalance.location_id == location_id,
+            ))
+            if balance is None or balance.quantity < quantity:
+                raise HTTPException(409, "Current location balances do not reconcile with this receipt; keep it in history.")
+            balance.quantity -= quantity
+            if balance.quantity == 0:
+                db.delete(balance)
+        for batch_id, quantity in receipt_by_batch.items():
+            db.get(Batch, batch_id).quantity -= quantity
+
+    db.add(AuditLog(user_id=request.state.user.id, actor_name=request.state.user.username,
+        action="grn.test_data_delete", module="grn", entity_type="Document",
+        entity_id=str(document.id), description="Superadmin removed invoice/GRN test data",
+        before_json=json.dumps({"invoice_number": document.invoice_number, "status": document.status,
+                                "receipt_quantities": receipt_by_batch}, sort_keys=True),
+        after_json="{}", outcome="SUCCESS", source="APP"))
+
+    if carton_ids:
+        db.query(LabelPrintEvent).filter(LabelPrintEvent.carton_id.in_(carton_ids)).delete(synchronize_session=False)
+        db.query(CartonLocationMovement).filter(CartonLocationMovement.carton_id.in_(carton_ids)).delete(synchronize_session=False)
+        db.query(PutawayTask).filter(PutawayTask.document_id == document_id).delete(synchronize_session=False)
+        db.query(ReceivingVariance).filter(ReceivingVariance.document_id == document_id).delete(synchronize_session=False)
+        db.query(ReceivingAudit).filter(ReceivingAudit.document_id == document_id).delete(synchronize_session=False)
+        db.query(CartonStockBalance).filter(CartonStockBalance.carton_id.in_(carton_ids)).delete(synchronize_session=False)
+        db.query(GrnCartonItem).filter(GrnCartonItem.carton_id.in_(carton_ids)).delete(synchronize_session=False)
+    if line_ids:
+        db.query(ReceivingVariance).filter(ReceivingVariance.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
+        db.query(PutawayTask).filter(PutawayTask.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
+        db.query(GrnCartonItem).filter(GrnCartonItem.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
+        db.query(GrnLineItem).filter(GrnLineItem.id.in_(line_ids)).delete(synchronize_session=False)
+    if carton_ids:
+        db.query(GrnCarton).filter(GrnCarton.id.in_(carton_ids)).delete(synchronize_session=False)
+    for batch_id in receipt_by_batch:
+        db.query(LocationMovement).filter(
+            LocationMovement.batch_id == batch_id,
+            (
+                (LocationMovement.movement_type == "GRN_RECEIPT")
+                & LocationMovement.reference.like(f"GRN-{document_id:05d}/%")
+            ) | (
+                (LocationMovement.movement_type == "BSMT_SECTION_SIMPLIFY")
+                & (LocationMovement.reason == "Basement stock moved to its alphabetic section")
+            ),
+        ).delete(synchronize_session=False)
+        db.query(LedgerMovement).filter(
+            LedgerMovement.batch_id == batch_id,
+            LedgerMovement.movement_type == "GRN_RECEIPT",
+            LedgerMovement.reference.like(f"GRN-{document_id:05d}/%"),
+        ).delete(synchronize_session=False)
+    db.query(ReceivingAudit).filter(ReceivingAudit.document_id == document_id).delete(synchronize_session=False)
+    db.query(ReceivingVariance).filter(ReceivingVariance.document_id == document_id).delete(synchronize_session=False)
+    db.query(PutawayTask).filter(PutawayTask.document_id == document_id).delete(synchronize_session=False)
+    db.delete(document)
+    for batch_id in line_batch_ids:
+        batch = db.get(Batch, batch_id)
+        if batch is None or batch.quantity != 0:
+            continue
+        db.query(InventoryLocationBalance).filter(
+            InventoryLocationBalance.batch_id == batch_id,
+            InventoryLocationBalance.quantity == 0,
+        ).delete(synchronize_session=False)
+        references = (
+            (GrnLineItem, GrnLineItem.batch_id),
+            (InventoryLocationBalance, InventoryLocationBalance.batch_id),
+            (LocationMovement, LocationMovement.batch_id),
+            (LedgerMovement, LedgerMovement.batch_id),
+            (PutawayTask, PutawayTask.batch_id),
+            (RfidTag, RfidTag.batch_id),
+            (StockReservation, StockReservation.batch_id),
+        )
+        if any(db.scalar(select(model.id).where(column == batch_id).limit(1)) for model, column in references):
+            continue
+        db.delete(batch)
+    db.commit()
+    return {"id": document_id, "deleted": True}
 
 
 @router.get("/api/v1/grn/{document_id}")
@@ -183,6 +314,20 @@ def get_grn_receiving(document_id: int, db: Session = Depends(get_db)):
     document = db.get(Document, document_id)
     if not document:
         raise HTTPException(404, "GRN not found")
+    if document.status == "REVIEW":
+        # OCR drafts have not created GRN lines yet. Rebuild the editable review
+        # form from the extracted source text so Continue review can resume it.
+        review_fields = extract_invoice(document.extracted_text or "")
+        review_fields.update({
+            "document_id": document.id,
+            "invoice_number": document.invoice_number or review_fields.get("invoice_number", ""),
+            "invoice_date": document.invoice_date or review_fields.get("invoice_date", ""),
+            "party_name": document.party_name or review_fields.get("party_name", ""),
+            "grand_total_paise": document.total_paise or review_fields.get("grand_total_paise", 0),
+            "expected_cartons": document.expected_cartons or review_fields.get("expected_cartons"),
+            "extracted_text": document.extracted_text or "",
+        })
+        return {**_summary(db, document), "lines": [], "cartons": [], "review_fields": review_fields}
     lines = []
     for item in db.scalars(select(GrnLineItem).where(GrnLineItem.document_id == document.id).order_by(GrnLineItem.line_number)).all():
         product, batch = db.get(Product, item.product_id), db.get(Batch, item.batch_id)
@@ -450,6 +595,9 @@ def receive_verified_grn(document_id: int, request: Request, db: Session = Depen
             basement = _default_receiving_location(
                 db, None if carton.mixed else product_storage_letter(product),
             )
+            batch = db.get(Batch, line.batch_id)
+            if batch:
+                batch.location = basement.code
             carton_balance = db.scalar(select(CartonStockBalance).where(
                 CartonStockBalance.carton_id == carton.id,
                 CartonStockBalance.batch_id == line.batch_id,

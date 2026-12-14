@@ -122,8 +122,8 @@ def _role_dict(db: Session, role: Role) -> dict:
     permissions = permissions_for_role(db, role.id)
     user_count = db.scalar(select(func.count(UserRole.id)).where(UserRole.role_id == role.id)) or 0
     navigation = {
-        row.module_key: row.sidebar_visible
-        for row in db.scalars(select(RoleNavigation).where(RoleNavigation.role_id == role.id)).all()
+        item["key"]: has_navigation_permission(item, permissions)
+        for item in NAVIGATION
     }
     return {
         "id": role.id,

@@ -47,6 +47,19 @@ def section_for_location(db: Session, location: WarehouseLocation) -> str | None
 def location_dict(db: Session, location: WarehouseLocation) -> dict:
     warehouse = db.get(Warehouse, location.warehouse_id)
     path = location_path(db, location)
+    names = [item.name for item in path]
+    basement_section = len(path) > 1 and path[0].code.endswith("-BSMT") and path[1].level == "SECTION"
+    if basement_section:
+        display_path = ["Basement", f"Section {path[1].storage_letter or path[1].name.removeprefix('Section ')}"]
+    else:
+        display_path = []
+        for item in path:
+            if item.level in {"FLOOR", "SECTION"}:
+                display_path.append(item.name)
+            elif item.level in {"RACK", "SHELF", "BIN"}:
+                display_path.append(item.name.split(" ")[-2] + " " + item.name.split(" ")[-1]
+                                    if item.name.endswith(("Rack 01", "Shelf 01", "Bin 01"))
+                                    else item.name)
     return {
         "id": location.id,
         "warehouse_id": location.warehouse_id,
@@ -56,7 +69,9 @@ def location_dict(db: Session, location: WarehouseLocation) -> dict:
         "name": location.name,
         "level": location.level,
         "storage_letter": section_for_location(db, location),
+        "floor_code": path[0].code if path else "",
         "path": [item.name for item in path],
+        "display_path": display_path or names,
         "active": location.active,
     }
 

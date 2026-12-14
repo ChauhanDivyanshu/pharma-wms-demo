@@ -18,7 +18,7 @@ from app.models import (
 from app.models.entities import utcnow
 from app.services.receiving_service import carton_dict, carton_printable, lock_receiving
 from app.services.storage_service import (
-    location_dict, product_storage_letter, section_for_location, suggested_locations,
+    location_dict, location_path, product_storage_letter, section_for_location, suggested_locations,
 )
 
 router = APIRouter()
@@ -67,8 +67,8 @@ def _eligible_location(db: Session, location_id: int) -> WarehouseLocation:
     location = db.get(WarehouseLocation, location_id)
     if location is None or not location.active:
         raise HTTPException(422, "Destination location is missing or inactive")
-    if location.level not in {"BIN", "LOCATION", "MIXED"}:
-        raise HTTPException(422, "Stock must be assigned to an active bin, location, or mixed-carton location")
+    if location.level not in {"SECTION", "BIN", "LOCATION", "MIXED"}:
+        raise HTTPException(422, "Stock must be assigned to an active Basement section or a Ground Floor storage location")
     if location.level != "MIXED" and db.scalar(select(WarehouseLocation.id).where(
         WarehouseLocation.parent_id == location.id,
         WarehouseLocation.active.is_(True),
@@ -155,11 +155,53 @@ def storage_locations(db: Session = Depends(get_db)):
     ]
 
 
+@router.get("/storage/floors")
+def storage_floors(db: Session = Depends(get_db)):
+    roots = {}
+    for location in db.scalars(select(WarehouseLocation).where(WarehouseLocation.active.is_(True))).all():
+        path = location_path(db, location)
+        if path and (path[0].level == "FLOOR" or path[0].code.endswith(("-BSMT", "-GF", "-1F", "-2F", "-FF"))):
+            root = path[0]
+            roots[root.code] = {"code": root.code, "name": root.name, "display_name": root.name}
+    return sorted(roots.values(), key=lambda floor: (0 if "BSMT" in floor["code"] else 1, floor["name"]))
+
+
+@router.get("/storage/section-balances")
+def storage_section_balances(floor_code: str, letter: str, db: Session = Depends(get_db)):
+    letter = letter.upper()
+    if len(letter) != 1 or letter not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        raise HTTPException(422, "Choose a section from A to Z")
+    floors = {item["code"] for item in storage_floors(db)}
+    if floor_code not in floors:
+        raise HTTPException(422, "Choose a configured warehouse floor")
+    rows = db.scalars(select(InventoryLocationBalance).where(InventoryLocationBalance.quantity > 0)).all()
+    result = []
+    for balance in rows:
+        location = db.get(WarehouseLocation, balance.location_id)
+        batch = db.get(Batch, balance.batch_id)
+        product = db.get(Product, batch.product_id) if batch else None
+        path = location_path(db, location) if location else []
+        if not product or not batch or not path or path[0].code != floor_code or product_storage_letter(product) != letter:
+            continue
+        result.append({"id":batch.id,"product_id":product.id,"product":product.name,
+                       "batch_number":batch.batch_number,"manufacturing_date":batch.manufacturing_date.isoformat() if batch.manufacturing_date else None,
+                       "expiry_date":batch.expiry_date.isoformat(),"quantity":balance.quantity,
+                       "location":" / ".join(location_dict(db, location)["display_path"]),
+                       "location_code":location.code,"quality_status":batch.quality_status})
+    return result
+
+
 @router.get("/storage/overview")
-def storage_overview(db: Session = Depends(get_db)):
+def storage_overview(floor_code: str | None = None, db: Session = Depends(get_db)):
     products = db.scalars(select(Product).where(Product.active.is_(True))).all()
     batches = db.scalars(select(Batch)).all()
     locations = db.scalars(select(WarehouseLocation).where(WarehouseLocation.active.is_(True))).all()
+    roots = {location.id: location_path(db, location)[0] for location in locations if location_path(db, location)}
+    floors = {root.code for root in roots.values() if root.level == "FLOOR" or root.code.endswith(("-BSMT", "-GF", "-1F", "-2F", "-FF"))}
+    if floor_code and floor_code not in floors:
+        raise HTTPException(422, "Choose a configured warehouse floor")
+    if floor_code:
+        locations = [location for location in locations if roots.get(location.id) and roots[location.id].code == floor_code]
     balances = db.scalars(select(InventoryLocationBalance).where(InventoryLocationBalance.quantity > 0)).all()
     location_qty: dict[int, int] = {}
     batch_qty: dict[int, int] = {}
@@ -169,12 +211,22 @@ def storage_overview(db: Session = Depends(get_db)):
     products_by_id = {item.id: item for item in products}
     batches_by_id = {item.id: item for item in batches}
     section_locations: dict[str, set[int]] = {letter: set() for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
-    for location in locations:
+    active_children = {location.parent_id for location in locations if location.parent_id is not None}
+    usable_locations = [location for location in locations
+                        if location.level in {"SECTION", "BIN", "LOCATION", "MIXED"}]
+    leaf_location_ids: dict[str, set[int]] = {letter: set() for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+    for location in usable_locations:
         letter = section_for_location(db, location)
         if letter in section_locations:
             section_locations[letter].add(location.id)
+            if location.id not in active_children:
+                leaf_location_ids[letter].add(location.id)
     cartons = db.scalars(select(GrnCarton)).all()
+    if floor_code:
+        cartons = [carton for carton in cartons if carton.location_id in {loc.id for loc in locations}]
     pending = db.scalars(select(PutawayTask).where(PutawayTask.status == "PENDING")).all()
+    if floor_code:
+        pending = [task for task in pending if task.suggested_location_id in {loc.id for loc in locations}]
     result = []
     today = date.today()
     for letter, location_ids in section_locations.items():
@@ -187,6 +239,12 @@ def storage_overview(db: Session = Depends(get_db)):
             if batch.product_id in section_product_ids
         }
         occupied = sum(1 for location_id in location_ids if location_qty.get(location_id, 0) > 0)
+        occupied_leaf = sum(1 for location_id in leaf_location_ids[letter] if location_qty.get(location_id, 0) > 0)
+        section_batch_stock = {
+            batch.id: sum(balance.quantity for balance in balances
+                          if balance.batch_id == batch.id and balance.location_id in location_ids)
+            for batch in batches if batch.product_id in section_product_ids
+        }
         section_cartons = [
             carton for carton in cartons
             if carton.location_id in location_ids
@@ -195,28 +253,30 @@ def storage_overview(db: Session = Depends(get_db)):
             1 for product in products
             if product.id in section_product_ids
             and product.reorder_level > 0
-            and sum(batch.quantity for batch in batches if batch.product_id == product.id) < product.reorder_level
+            and sum(section_batch_stock.get(batch.id, 0) for batch in batches if batch.product_id == product.id) < product.reorder_level
         )
         near_expiry = sum(
             1 for batch in batches
             if batch.id in section_batch_ids
             and today <= batch.expiry_date <= today + timedelta(days=90)
-            and batch.quantity > 0
+            and section_batch_stock.get(batch.id, 0) > 0
         )
+        floor_products = {batch.product_id for batch in batches if batch.id in batch_qty and any(
+            balance.batch_id == batch.id and balance.location_id in location_ids and balance.quantity > 0 for balance in balances)}
         result.append({
             "letter": letter,
-            "products": len(section_product_ids),
+            "products": len(floor_products) if floor_code else len(section_product_ids),
             "cartons": len(section_cartons),
             "available_stock": sum(
                 balance.quantity for balance in balances
                 if balance.location_id in location_ids
             ),
             "occupied_locations": occupied,
-            "empty_locations": max(len(location_ids) - occupied, 0),
+            "empty_locations": max(len(leaf_location_ids[letter]) - occupied_leaf, 0),
             "low_stock_alerts": low_stock,
             "near_expiry_items": near_expiry,
             "pending_putaway": sum(1 for task in pending if task.suggested_section == letter),
-            "locations": len(location_ids),
+            "locations": len(leaf_location_ids[letter]),
         })
     return result
 

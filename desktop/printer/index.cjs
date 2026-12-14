@@ -62,7 +62,7 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl, authorize }) {
     try {
       await session.connect(); serviceOnline = true;
       await session.openPort(); await session.ready();
-      return { serviceOnline: true, printerConnected: true, busy: false, message: "SITS legacy service and USB printer are ready." };
+      return { serviceOnline: true, printerConnected: true, busy: false, message: "Local print service and USB printer are ready." };
     } catch (error) {
       return { serviceOnline, printerConnected: false, busy: false, message: error.message };
     } finally { session.close(); busy = false; }
@@ -82,7 +82,7 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl, authorize }) {
       fs.mkdirSync(target, { recursive: true });
       for (const name of ["ZMPrintService.exe", "ZMPrintService.exe.config", "ZMPrintService.ini", "ZMPCL.dll"]) {
         const source = path.join(serviceSource(), name);
-        if (!fs.existsSync(source)) return { ok: false, message: `Missing vendor runtime ${name}. Restore desktop/printer-service/ZMPrintService from the supplied SITS bundle.` };
+        if (!fs.existsSync(source)) return { ok: false, message: `Missing vendor runtime ${name}. Restore the printer service files under desktop/printer-service/ZMPrintService.` };
         const destination = path.join(target, name);
         const bytes = fs.readFileSync(source);
         if (!fs.existsSync(destination) || !fs.readFileSync(destination).equals(bytes)) fs.writeFileSync(destination, bytes);
@@ -96,7 +96,7 @@ function registerPrinterIpc({ app, ipcMain, devServerUrl, authorize }) {
         await delay(500);
         if (launchError) return { ok: false, message: launchError.message };
         const probe = new PrinterSocket({ timeoutMs: 500 });
-        try { await probe.connect(); return { ok: true, message: "SITS legacy printer service started. Check the printer connection." }; }
+        try { await probe.connect(); return { ok: true, message: "Local printer service started. Check the printer connection." }; }
         catch { /* startup not ready yet */ }
         finally { probe.close(); }
       }

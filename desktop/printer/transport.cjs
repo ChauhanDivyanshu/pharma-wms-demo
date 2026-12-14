@@ -67,7 +67,7 @@ class PrinterSocket {
             const end = this.buffer.indexOf("\r\n\r\n"); if (end < 0) return;
             const headers = this.buffer.subarray(0, end).toString("ascii");
             if (!/^HTTP\/1\.1 101\b/.test(headers) || !headers.split(/\r\n/).some((line) => /^Sec-WebSocket-Accept:/i.test(line) && line.split(":").slice(1).join(":").trim() === expected)) {
-              throw new Error("Port 1808 is not the supported SITS WebSocket printer service.");
+              throw new Error("Port 1808 is not the supported local printer service.");
             }
             this.buffer = this.buffer.subarray(end + 4); this.upgraded = true; finish();
           }

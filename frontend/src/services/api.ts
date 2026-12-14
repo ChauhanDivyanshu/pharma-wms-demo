@@ -129,7 +129,7 @@ export interface Product {
   active: boolean;
   mrp: number;
   available_stock?: number;
-  stock_locations?: {id:number;name:string;code:string;path:string[];quantity:number}[];
+  stock_locations?: {id:number;name:string;code:string;path:string[];display_path?:string[];quantity:number}[];
 }
 
 export interface Warehouse {
@@ -150,6 +150,8 @@ export interface WarehouseLocation {
   storage_letter: string | null;
   warehouse?: string;
   path?: string[];
+  display_path?: string[];
+  floor_code?: string;
   active: boolean;
 }
 
@@ -207,8 +209,13 @@ export interface RfidTag {
   product: string;
   batch: string;
   carton_code: string;
+  tag_type: string;
+  quantity: number;
+  location: string;
+  location_code: string;
   status: string;
   simulation: boolean;
+  source_carton_id?: number | null;
 }
 
 export interface SalesOrder {
@@ -229,6 +236,10 @@ export interface SalesOrder {
   version: number;
   reference: string;
   remarks: string;
+  billing_status: "PENDING" | "ISSUED";
+  invoice_number: string | null;
+  billed_by: string | null;
+  billed_at: string | null;
   created_at: string;
   updated_at: string | null;
   last_activity: {action: string; actor: string; created_at: string} | null;
@@ -252,9 +263,16 @@ export interface SalesOrder {
     product: string;
     pack: string;
     batch_constraint: string | null;
+    hsn: string;
+    mrp_paise: number;
+    rate_paise: number;
+    discount_bps: number;
+    cgst_bps: number;
+    sgst_bps: number;
     quantity: number;
     required_quantity: number;
     allocated_quantity: number;
+    shortage_quantity?: number;
     picked_quantity: number;
     remaining_quantity: number;
     allocations: {
@@ -296,6 +314,61 @@ export interface SalesOrdersPage {
   page_size: number;
 }
 
+export interface HandheldOrder {
+  id: number;
+  order_id: number;
+  order_number: string;
+  document_number: string;
+  document_date: string | null;
+  customer_name: string;
+  status: string;
+  version: number;
+  line_count: number;
+  required_quantity: number;
+  allocated_quantity: number;
+  picked_quantity: number;
+  remaining_quantity: number;
+  lines: {
+    id: number;
+    product: string;
+    pack: string;
+    batch_constraint: string | null;
+    quantity: number;
+    allocated_quantity: number;
+    shortage_quantity: number;
+    picked_quantity: number;
+    allocations: {
+      reservation_id: number;
+      batch: string;
+      expiry_date: string;
+      location: {id:number;code:string;name:string;section:string|null}|null;
+      carton_id: number | null;
+      carton_epc: string | null;
+      quantity: number;
+      picked_quantity: number;
+      remaining_quantity: number;
+    }[];
+  }[];
+}
+export interface HandheldOrdersPage {items: HandheldOrder[]; total: number; page: number; page_size: number}
+export interface HandheldAuditItem {
+  id: number;
+  action: string;
+  line_id: number | null;
+  reservation_id: number | null;
+  carton_id: number | null;
+  quantity_delta: number;
+  before: Record<string, unknown>;
+  after: Record<string, unknown>;
+  actor: string | null;
+  source: string;
+  device_id: string | null;
+  reason: string;
+  operation_id: string;
+  created_at: string;
+}
+export interface HandheldAuditLog {order_id: number; items: HandheldAuditItem[]; total: number}
+
 export interface SalesDocumentExtraction {
   parser_version: string;
   document_format?: string;
@@ -317,6 +390,14 @@ export interface SalesDocumentExtraction {
     expiry: string;
     quantity: number | null;
     quantity_unit?: string;
+    mrp?: string;
+    rate?: string;
+    discount?: string;
+    cgst?: string;
+    sgst?: string;
+    gst_value?: string;
+    value?: string;
+    amount?: string;
     source_page: number;
     source_text: string;
     review_status: string;
@@ -363,6 +444,7 @@ export interface GrnReceiving {
   expected_cartons: number;
   verified_cartons: number;
   carton_mode?: "LINE" | "MANUAL";
+  review_fields?: ExtractedInvoice;
   can_receive?: boolean;
   cartons: ReceivingCarton[];
   lines: {

@@ -11,6 +11,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.master_data import router as master_data_router
 from app.api.v1.storage import router as storage_router
 from app.core.auth_middleware import ApiAuthMiddleware
+from app.core.rbac import bootstrap_rbac
 from app.database.legacy_schema import apply_additive_legacy_schema
 from app.database.rbac_migration import apply_rbac_migration
 from app.database.session import SessionLocal, acquire_database_lock, engine
@@ -35,6 +36,7 @@ apply_additive_legacy_schema(engine)
 async def lifespan(_app: FastAPI):
     session_factory = getattr(_app.state, "session_factory", None) or SessionLocal
     with session_factory() as db:
+        bootstrap_rbac(db)
         if os.getenv("WMS_SEED_DEMO_DATA", "true").strip().lower() not in {"0", "false", "no", "off"}:
             seed_demo(db)
         migrate_pending_grn_putaway_to_basement(db)

@@ -20,6 +20,8 @@ import { Rfid } from "./pages/rfid/Rfid";
 import { Grn } from "./pages/grn/Grn";
 import { Ledger } from "./pages/ledger/Ledger";
 import { Outbound } from "./pages/outbound/Outbound";
+import { HandheldPicker } from "./pages/outbound/HandheldPicker";
+import { Accounting } from "./pages/accounting/Accounting";
 import { MasterData } from "./pages/master-data/MasterData";
 import { Storage } from "./pages/storage/Storage";
 import { StorageSection } from "./pages/storage/StorageSection";
@@ -42,7 +44,7 @@ function storedAuthUser(): AuthUser | null {
 
 const viewPermissions: Partial<Record<View, string>> = {
   dashboard:"dashboard.read", master:"master.read", batches:"inventory.read",
-  inward:"grn.read", grn:"grn.read", outbound:"sales.read",
+  inward:"grn.ocr", grn:"grn.read", outbound:"sales.read", handheld:"sales.read", accounting:"sales.invoice",
   inventory:"inventory.read", storage:"storage.read", variance:"variances.read",
   printer:"printer.read", rfid:"rfid.read", ledger:"inventory.read", reports:"inventory.read",
   quality:"inventory.read", adminUsers:"users.read", adminRoles:"roles.read",
@@ -242,13 +244,23 @@ function App() {
   }
 
   const requiredPermission = viewPermissions[view];
-  const accessDenied = view === "reports"
+  const isSuperAdmin = Boolean(authUser?.roles?.some(role => role.code === "super_admin")
+    || ["super admin", "superadministrator", "administrator", "admin"].includes(authUser?.role?.trim().toLowerCase() || ""));
+  const canAccessView = (target: View) => {
+    if (isSuperAdmin || target === "account" || target === "settings") return true;
+    if (target === "reports") return reportPermissions.some(permission => authUser?.permissions.includes(permission));
+    const permission = viewPermissions[target];
+    return Boolean(permission && authUser?.permissions.includes(permission));
+  };
+  const accessDenied = !isSuperAdmin && (view === "reports"
     ? !reportPermissions.some(permission => authUser?.permissions.includes(permission))
-    : Boolean(requiredPermission && !authUser?.permissions.includes(requiredPermission));
-  return <PermissionContext.Provider value={authUser?.permissions ?? []}><MainLayout view={view} setView={setView} username={username} navigationVisibility={authUser?.navigation ?? {}} previewMode={previewMode} sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} connectionState={connectionState} connectionMessage={connectionMessage} logout={logout}>
+    : view === "account" || view === "settings"
+      ? false
+      : !requiredPermission || !authUser?.permissions.includes(requiredPermission));
+  return <PermissionContext.Provider value={authUser?.permissions ?? []}><MainLayout view={view} setView={setView} username={username} permissions={authUser?.permissions ?? []} superAdmin={isSuperAdmin} previewMode={previewMode} sidebarCollapsed={sidebarCollapsed} setSidebarCollapsed={setSidebarCollapsed} connectionState={connectionState} connectionMessage={connectionMessage} logout={logout}>
       <fieldset className="page-fieldset" disabled={previewMode && view !== "settings"}>
-        {accessDenied && <div className="content"><section className="card pad"><div className="eyebrow">ACCESS CONTROL</div><h1>Access denied</h1><p>Your assigned roles do not grant permission to open this page.</p></section></div>}
-        {!accessDenied && view === "dashboard" && <Dashboard setView={setView} connectionMessage={connectionMessage}/>}
+        {accessDenied && <div className="content"><section className="card pad"><div className="eyebrow">ACCESS CONTROL</div><h1>Access denied</h1><p>Your assigned roles do not grant permission to open this page. Ask an administrator to grant the required permission.</p><button className="button secondary" onClick={()=>setView("dashboard")}>Back to dashboard</button></section></div>}
+        {!accessDenied && view === "dashboard" && <Dashboard setView={setView} canAccessView={canAccessView} connectionMessage={connectionMessage}/>}
         {!accessDenied && view === "inward" && <Inward setView={setView}/>}
         {!accessDenied && view === "inventory" && <Inventory/>}
         {!accessDenied && view === "storage" && (storageLetter ? <StorageSection key={storageLetter} letter={storageLetter}/> : <Storage/>)}
@@ -261,6 +273,8 @@ function App() {
         {!accessDenied && view === "grn" && <Grn/>}
         {!accessDenied && view === "ledger" && <Ledger/>}
         {!accessDenied && view === "outbound" && <Outbound/>}
+        {!accessDenied && view === "handheld" && <HandheldPicker/>}
+        {!accessDenied && view === "accounting" && <Accounting/>}
         {!accessDenied && view === "master" && <MasterData/>}
         {!accessDenied && view === "account" && <Account username={username} onPasswordChanged={()=>void logout()}/>}
         {!accessDenied && view === "settings" && <ApiSettings apiBaseUrl={apiBaseUrl} connectionState={connectionState} connectionMessage={connectionMessage} onSave={saveConnection}/>}

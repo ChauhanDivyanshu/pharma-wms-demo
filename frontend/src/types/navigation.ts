@@ -1,4 +1,4 @@
-export type View = "dashboard" | "inventory" | "inward" | "grn" | "rfid" | "ledger" | "outbound" | "master" | "account" | "batches" | "quality" | "reports" | "settings" | "storage" | "variance" | "printer" | "adminUsers" | "adminRoles" | "adminActivity" | "adminSystem" | "adminDatabase";
+export type View = "dashboard" | "inventory" | "inward" | "grn" | "rfid" | "ledger" | "outbound" | "handheld" | "accounting" | "master" | "account" | "batches" | "quality" | "reports" | "settings" | "storage" | "variance" | "printer" | "adminUsers" | "adminRoles" | "adminActivity" | "adminSystem" | "adminDatabase";
 export type ConnectionState = "checking" | "connected" | "disconnected";
 export type DemoAccount = { username: string; password: string; display_name: string; role: string };
 export type DemoAccountsResponse = { enabled: boolean; setup_required: boolean; accounts: DemoAccount[] };
