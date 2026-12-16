@@ -93,6 +93,32 @@ def _backup(database_path: Path) -> tuple[Path, str]:
     return backup_path, digest.hexdigest()
 
 
+def _child_first_reset_order(table_names: tuple[str, ...], inspector) -> list[str]:
+    """Delete referencing tables before the rows they reference."""
+    ordered: list[str] = []
+    remaining = set(table_names)
+    while remaining:
+        ready = {
+            table_name
+            for table_name in remaining
+            if not any(
+                other != table_name
+                and any(
+                    foreign_key.get("referred_table") == table_name
+                    for foreign_key in inspector.get_foreign_keys(other)
+                )
+                for other in remaining
+            )
+        }
+        if not ready:
+            # Cyclic/self-referencing constraints are deferred in the reset transaction.
+            ordered.extend(table for table in table_names if table in remaining)
+            break
+        ordered.extend(table for table in table_names if table in ready)
+        remaining.difference_update(ready)
+    return ordered
+
+
 def _reset(mode: str, username: str, password: str) -> Path:
     if engine.dialect.name != "sqlite" or not engine.url.database or engine.url.database == ":memory:":
         raise RuntimeError("Offline reset is supported only for a file-backed SQLite database.")
@@ -122,18 +148,24 @@ def _reset(mode: str, username: str, password: str) -> Path:
         schema_version = migration.version
 
     backup_path, checksum = _backup(database_path)
-    tables = set(inspect(engine).get_table_names())
+    schema = inspect(engine)
+    tables = set(schema.get_table_names())
+    reset_tables = WAREHOUSE_RESET_TABLES
+    if mode == "factory":
+        reset_tables += FACTORY_RESET_TABLES
+    reset_order = _child_first_reset_order(reset_tables, schema)
     with engine.begin() as connection:
+        # Warehouse locations contain a self-reference, and some legacy schemas
+        # contain cycles. All rows are cleared in this transaction, so validate
+        # deferred references only at commit after the full reset is complete.
+        connection.exec_driver_sql("PRAGMA defer_foreign_keys=ON")
         if {"sales_document_intakes", "sales_orders"}.issubset(tables):
             connection.execute(text("UPDATE sales_orders SET source_document_id = NULL"))
             connection.execute(text("UPDATE sales_document_intakes SET order_id = NULL"))
-        for table_name in WAREHOUSE_RESET_TABLES:
+        for table_name in reset_order:
             if table_name in tables:
                 connection.execute(text(f'DELETE FROM "{table_name}"'))
         if mode == "factory":
-            for table_name in FACTORY_RESET_TABLES:
-                if table_name in tables:
-                    connection.execute(text(f'DELETE FROM "{table_name}"'))
             for table_name in ("refresh_tokens", "user_roles"):
                 if table_name in tables:
                     connection.execute(text(f'DELETE FROM "{table_name}"'))
