@@ -28,15 +28,20 @@ export const navigation: { id: View; label: string; icon: typeof LayoutDashboard
 ];
 // Groups are permanently visible parent sections; child links stay expanded
 // underneath and are filtered individually by the user's permissions.
-export const navigationGroups: { id: string; label: string; children: View[] }[] = [
-  { id: "operations", label: "Warehouse Operations", children: ([
-    "dashboard", "master", "batches", "inward", "grn", "outbound", "handheld", "accounting",
-    "inventory", "storage", "rfid", "printer", "variance", "quality", "reports", "ledger",
+export const navigationGroups: { id: string; label: string; icon: typeof Warehouse; children: View[] }[] = [
+  { id: "operations", label: "Warehouse Operations", icon: PackageSearch, children: ([
+    "dashboard", "batches", "inventory", "variance", "quality", "reports", "ledger",
   ] as View[]) },
-  { id: "administration", label: "Administration", children: ([
+  { id: "master-data", label: "Master Data", icon: Database, children: ["master"] as View[] },
+  { id: "storage", label: "Storage", icon: Warehouse, children: ["storage"] as View[] },
+  { id: "receiving-operations", label: "Receiving Operations", icon: Truck, children: ["inward", "grn"] as View[] },
+  { id: "printer-operations", label: "Printer Operations", icon: Printer, children: ["rfid", "printer"] as View[] },
+  { id: "sales-operations", label: "Sales Operations", icon: ShoppingCart, children: ["outbound", "handheld"] as View[] },
+  { id: "accounting", label: "Accounting", icon: ReceiptText, children: ["accounting"] as View[] },
+  { id: "administration", label: "Administration", icon: ShieldCheck, children: ([
     "adminUsers", "adminRoles", "adminActivity", "adminSystem", "adminDatabase",
   ] as View[]) },
-  { id: "account-settings", label: "System & account", children: ["settings", "account"] as View[] },
+  { id: "account-settings", label: "System & account", icon: Settings, children: ["settings", "account"] as View[] },
 ];
 export const viewPaths: Record<View,string> = {
   dashboard:"/", inventory:"/inventory", inward:"/inward", grn:"/grn", rfid:"/rfid",

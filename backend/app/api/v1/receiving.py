@@ -3,14 +3,15 @@ import json
 import secrets
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from sqlalchemy import func, select, update
+from sqlalchemy import bindparam, func, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.models import (AuditLog, Batch, CartonLocationMovement, CartonStockBalance, Document, GrnCarton,
                         GrnCartonItem, GrnLineItem, InventoryLocationBalance, LedgerMovement,
                         LocationMovement, Product, PutawayTask, ReceivingAudit, RfidTag,
-                        ReceivingVariance, StockReservation, Warehouse, WarehouseLocation)
+                        ReceivingVariance, SalesOrderEvent, SalesPickEvent, StockReservation,
+                        Warehouse, WarehouseLocation)
 from app.models.entities import LabelPrintEvent, utcnow
 from app.core.rbac import is_super_admin
 from app.services.ocr_service import extract_invoice, extract_text
@@ -195,53 +196,79 @@ def delete_test_grn(document_id: int, request: Request, db: Session = Depends(ge
     line_ids = [item.id for item in lines]
     items = db.scalars(select(GrnCartonItem).where(GrnCartonItem.carton_id.in_(carton_ids))).all() if carton_ids else []
     receipt_by_batch: dict[int, int] = {}
-    receipt_by_location: dict[tuple[int, int], int] = {}
 
     if document.status == "POSTED":
         for item in items:
             line = db.get(GrnLineItem, item.grn_line_id)
-            carton = db.get(GrnCarton, item.carton_id)
-            stock = db.scalar(select(CartonStockBalance).where(
-                CartonStockBalance.carton_id == carton.id,
-                CartonStockBalance.batch_id == line.batch_id,
-            ))
-            if stock is None or stock.location_id is None or stock.quantity != item.quantity:
-                raise HTTPException(409, "This receipt has been moved, split, or partly used. Keep it in history; return its stock to the original cartons before deleting test data.")
             receipt_by_batch[line.batch_id] = receipt_by_batch.get(line.batch_id, 0) + item.quantity
-            key = (line.batch_id, stock.location_id)
-            receipt_by_location[key] = receipt_by_location.get(key, 0) + item.quantity
 
         for batch_id, quantity in receipt_by_batch.items():
             batch = db.get(Batch, batch_id)
-            if batch is None or batch.quantity < quantity:
-                raise HTTPException(409, "Receipt quantities no longer reconcile with batch stock; keep this invoice for inventory history.")
-            if db.scalar(select(StockReservation.id).where(StockReservation.batch_id == batch_id).limit(1)):
-                raise HTTPException(409, "This receipt's batch is reserved for an order. Cancel the reservation before deleting the test invoice.")
-            if db.scalar(select(RfidTag.id).where(RfidTag.batch_id == batch_id).limit(1)):
-                raise HTTPException(409, "This receipt's batch has item tags. Remove or reconcile those tags before deleting the invoice.")
+            if batch is None or batch.quantity != quantity:
+                raise HTTPException(409, "This batch's on-hand quantity does not match this invoice. Keep it in history to protect stock from other receipts or previous use.")
+            if db.scalar(select(StockReservation.id).where(
+                StockReservation.batch_id == batch_id,
+                StockReservation.status.in_(("RESERVED", "PARTIALLY_PICKED")),
+            ).limit(1)):
+                raise HTTPException(409, "This receipt's stock is reserved or partly picked for a sales order. Cancel the order before deleting the test invoice.")
+            tags = db.scalars(select(RfidTag).where(RfidTag.batch_id == batch_id)).all()
+            # Older loose-item tags may have no source carton. The batch-level
+            # ownership checks below make those orphaned links safe to clean up;
+            # a non-null link to a different carton remains protected.
+            if any(tag.source_carton_id is not None and tag.source_carton_id not in carton_ids for tag in tags):
+                raise HTTPException(409, "This batch has RFID/QR tags linked to another carton. Reconcile those tags before deleting the invoice.")
             movements = db.scalars(select(LocationMovement).where(LocationMovement.batch_id == batch_id)).all()
+            internal_moves = {"PUTAWAY", "RELOCATION", "CARTON_RELOCATION", "BSMT_SECTION_SIMPLIFY",
+                              "BSMT_SECTION_ASSIGN", "LOOSE_ITEM_PUTAWAY"}
             if any(not (
-                movement.movement_type == "GRN_RECEIPT" and movement.reference.startswith(f"GRN-{document_id:05d}/")
-                or movement.movement_type == "BSMT_SECTION_SIMPLIFY"
-                and movement.reason == "Basement stock moved to its alphabetic section"
+                movement.movement_type == "GRN_RECEIPT" and (
+                    movement.reference.startswith(f"GRN-{document_id:05d}/")
+                    or movement.reference.startswith(f"GRN-{document_id:05d}-TASK-")
+                )
+                or movement.movement_type in internal_moves
             ) for movement in movements):
-                raise HTTPException(409, "This receipt's stock has later warehouse movements. Keep the invoice in history.")
+                raise HTTPException(409, "This batch has a warehouse movement that cannot be safely reversed. Keep the invoice in history.")
             ledger = db.scalars(select(LedgerMovement).where(LedgerMovement.batch_id == batch_id)).all()
             if any(movement.movement_type != "GRN_RECEIPT" or not movement.reference.startswith(f"GRN-{document_id:05d}/") for movement in ledger):
-                raise HTTPException(409, "This receipt's stock has later ledger activity. Keep the invoice in history.")
-
-        for (batch_id, location_id), quantity in receipt_by_location.items():
-            balance = db.scalar(select(InventoryLocationBalance).where(
+                raise HTTPException(409, "This batch has sales or other stock-ledger activity. Keep the invoice in history.")
+            location_total = db.scalar(select(func.coalesce(func.sum(InventoryLocationBalance.quantity), 0)).where(
                 InventoryLocationBalance.batch_id == batch_id,
-                InventoryLocationBalance.location_id == location_id,
-            ))
-            if balance is None or balance.quantity < quantity:
-                raise HTTPException(409, "Current location balances do not reconcile with this receipt; keep it in history.")
-            balance.quantity -= quantity
-            if balance.quantity == 0:
-                db.delete(balance)
-        for batch_id, quantity in receipt_by_batch.items():
-            db.get(Batch, batch_id).quantity -= quantity
+            )) or 0
+            if location_total != batch.quantity:
+                raise HTTPException(409, "This batch's warehouse balances do not match its on-hand quantity. Reconcile inventory before deleting the invoice.")
+            other_carton_stock = db.scalar(select(CartonStockBalance.id).where(
+                CartonStockBalance.batch_id == batch_id,
+                CartonStockBalance.carton_id.not_in(carton_ids),
+            ).limit(1)) if carton_ids else db.scalar(select(CartonStockBalance.id).where(
+                CartonStockBalance.batch_id == batch_id,
+            ).limit(1))
+            if other_carton_stock:
+                raise HTTPException(409, "This batch is also linked to another carton. Keep the invoice in history to protect that stock.")
+
+        carton_tags = db.scalars(select(RfidTag).where(RfidTag.source_carton_id.in_(carton_ids))).all() if carton_ids else []
+        if any(tag.batch_id not in receipt_by_batch for tag in carton_tags):
+            raise HTTPException(409, "This invoice's carton has a tag for unrelated stock. Reconcile that tag before deleting the invoice.")
+        if carton_ids and (
+            db.scalar(select(StockReservation.id).where(StockReservation.carton_id.in_(carton_ids)).limit(1))
+            or db.scalar(select(SalesPickEvent.id).where(SalesPickEvent.carton_id.in_(carton_ids)).limit(1))
+            or db.scalar(select(SalesOrderEvent.id).where(SalesOrderEvent.carton_id.in_(carton_ids)).limit(1))
+        ):
+            raise HTTPException(409, "This receipt's cartons have sales-order history. Keep the invoice in history to preserve that record.")
+
+        # The batch is exclusive to this receipt: active reservations, later
+        # ledger use, external carton links and mismatched totals are rejected.
+        if receipt_by_batch:
+            batch_ids = list(receipt_by_batch)
+            db.query(InventoryLocationBalance).filter(InventoryLocationBalance.batch_id.in_(batch_ids)).delete(synchronize_session=False)
+            tag_ids = select(RfidTag.id).where(RfidTag.batch_id.in_(batch_ids))
+            db.query(LabelPrintEvent).filter(LabelPrintEvent.rfid_tag_id.in_(tag_ids)).delete(synchronize_session=False)
+            # Remove tags by their verified, exclusive batch ownership so legacy
+            # tags with a missing source_carton_id do not leave an orphan batch.
+            db.query(RfidTag).filter(RfidTag.batch_id.in_(batch_ids)).delete(synchronize_session=False)
+            db.query(LocationMovement).filter(LocationMovement.batch_id.in_(batch_ids)).delete(synchronize_session=False)
+            db.query(LedgerMovement).filter(LedgerMovement.batch_id.in_(batch_ids)).delete(synchronize_session=False)
+            for batch_id in batch_ids:
+                db.get(Batch, batch_id).quantity = 0
 
     db.add(AuditLog(user_id=request.state.user.id, actor_name=request.state.user.username,
         action="grn.test_data_delete", module="grn", entity_type="Document",
@@ -250,6 +277,7 @@ def delete_test_grn(document_id: int, request: Request, db: Session = Depends(ge
                                 "receipt_quantities": receipt_by_batch}, sort_keys=True),
         after_json="{}", outcome="SUCCESS", source="APP"))
 
+    legacy_tables = set(inspect(db.get_bind()).get_table_names())
     if carton_ids:
         db.query(LabelPrintEvent).filter(LabelPrintEvent.carton_id.in_(carton_ids)).delete(synchronize_session=False)
         db.query(CartonLocationMovement).filter(CartonLocationMovement.carton_id.in_(carton_ids)).delete(synchronize_session=False)
@@ -258,13 +286,24 @@ def delete_test_grn(document_id: int, request: Request, db: Session = Depends(ge
         db.query(ReceivingAudit).filter(ReceivingAudit.document_id == document_id).delete(synchronize_session=False)
         db.query(CartonStockBalance).filter(CartonStockBalance.carton_id.in_(carton_ids)).delete(synchronize_session=False)
         db.query(GrnCartonItem).filter(GrnCartonItem.carton_id.in_(carton_ids)).delete(synchronize_session=False)
+        if "carton_label_events" in legacy_tables:
+            statement = text("DELETE FROM carton_label_events WHERE carton_id IN :carton_ids").bindparams(
+                bindparam("carton_ids", expanding=True))
+            db.execute(statement, {"carton_ids": carton_ids})
+        if "grn_variances" in legacy_tables:
+            db.execute(text("DELETE FROM grn_variances WHERE document_id = :document_id"),
+                       {"document_id": document_id})
+        # Cartons reference their source line, so remove cartons before lines.
+        db.query(GrnCarton).filter(GrnCarton.id.in_(carton_ids)).delete(synchronize_session=False)
     if line_ids:
         db.query(ReceivingVariance).filter(ReceivingVariance.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
         db.query(PutawayTask).filter(PutawayTask.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
         db.query(GrnCartonItem).filter(GrnCartonItem.grn_line_id.in_(line_ids)).delete(synchronize_session=False)
+        if "grn_variances" in legacy_tables:
+            statement = text("DELETE FROM grn_variances WHERE grn_line_id IN :line_ids").bindparams(
+                bindparam("line_ids", expanding=True))
+            db.execute(statement, {"line_ids": line_ids})
         db.query(GrnLineItem).filter(GrnLineItem.id.in_(line_ids)).delete(synchronize_session=False)
-    if carton_ids:
-        db.query(GrnCarton).filter(GrnCarton.id.in_(carton_ids)).delete(synchronize_session=False)
     for batch_id in receipt_by_batch:
         db.query(LocationMovement).filter(
             LocationMovement.batch_id == batch_id,
@@ -306,7 +345,10 @@ def delete_test_grn(document_id: int, request: Request, db: Session = Depends(ge
             continue
         db.delete(batch)
     db.commit()
-    return {"id": document_id, "deleted": True}
+    return {"id": document_id, "deleted": True,
+            "removed_batches": len(receipt_by_batch),
+            "removed_stock_units": sum(receipt_by_batch.values()),
+            "product_master_data_preserved": True}
 
 
 @router.get("/api/v1/grn/{document_id}")

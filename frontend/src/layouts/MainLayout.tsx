@@ -49,7 +49,7 @@ export function MainLayout({view,setView,username,permissions,superAdmin=false,p
           const next=new Set(current);
           if(next.has(group.id))next.delete(group.id);else next.add(group.id);
           return next;
-        })}><Warehouse size={15}/><span>{group.label}</span><ChevronDown size={14} className="nav-group-chevron"/></button>
+        })}><group.icon size={15}/><span>{group.label}</span><ChevronDown size={14} className="nav-group-chevron"/></button>
         <div className="nav-group-items" id={itemsId} hidden={!expanded}>{group.items.map(({ id, label, icon: Icon }) => <button key={id} onClick={() => setView(id)} className={view === id ? "nav-item selected" : "nav-item"}><Icon size={18}/>{label}</button>)}</div>
       </section>;
       })}</nav>
@@ -57,7 +57,7 @@ export function MainLayout({view,setView,username,permissions,superAdmin=false,p
     </aside>
     <main className="main">
       <header className="topbar">
-        <div className="topbar-leading"><button className="sidebar-toggle" onClick={()=>setSidebarCollapsed(!sidebarCollapsed)} aria-label={sidebarCollapsed?"Expand navigation":"Collapse navigation"}><Menu size={17}/></button><div className="crumb"><Warehouse size={16}/> Care Formulation <span>/</span> {navigation.find(n => n.id === view)?.label}</div></div>
+        <div className="topbar-leading"><button className="sidebar-toggle" onClick={()=>setSidebarCollapsed(!sidebarCollapsed)} aria-label={sidebarCollapsed?"Expand navigation":"Collapse navigation"}><Menu size={17}/></button><div className="crumb"><button className="crumb-home" onClick={()=>setView("dashboard")} aria-label="Go to dashboard"><Warehouse size={16}/> Care Formulation</button><span>/</span> {navigation.find(n => n.id === view)?.label}</div></div>
         <div className="top-actions">
           <span className={`connection-pill ${connectionState}`} title={connectionMessage}><span className="health-dot"/>{connectionState === "connected" ? "Backend connected" : connectionState === "checking" ? "Checking backend…" : "Backend not connected"}</span>
           <div className="profile-menu" ref={profileMenuRef}>
